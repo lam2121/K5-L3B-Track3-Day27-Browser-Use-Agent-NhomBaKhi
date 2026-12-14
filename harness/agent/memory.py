@@ -219,8 +219,11 @@ def update_memory(
 
     # Chỉ chuyển mã tem sang dữ kiện bền khi có bằng chứng mở khóa.
     hypotheses = memory["unverified_hypotheses"]
-    if not get_fact(memory, STAMP_KEY) and not any(r.get("in_dialog") for r in refs):
-        text_lines = text.splitlines()
+    # Hộp thoại chỉ chặn việc ĐỌC ứng viên tem; bằng chứng mở khoá (chuyển phòng ngay sau «Mở chốt») vẫn phải
+    # được ghi nhận dù phòng kế mở ra kèm hộp thoại — nếu bỏ lỡ bước này thì bằng chứng mất hẳn.
+    if not get_fact(memory, STAMP_KEY):
+        has_dialog = any(r.get("in_dialog") for r in refs)
+        text_lines = [] if has_dialog else text.splitlines()
         book_text = []
         for index, line in enumerate(text_lines):
             label = norm_text(line)
@@ -250,7 +253,7 @@ def update_memory(
         holder = next((m for line in lines if (m := _OFFICIAL_STAMP.search(line))), None)
         still_locked = any(_LOCKED.search(norm_text(line)) and not norm_text(line).startswith(("cửa ", "cổng "))
                            for line in lines)
-        if transitioned or (not still_locked and (confirmed or holder)):
+        if transitioned or (not has_dialog and not still_locked and (confirmed or holder)):
             candidate = next(
                 (entry["value"] for entry in hypotheses
                  if isinstance(entry, dict) and entry.get("key") == _CANDIDATE and entry.get("value")),

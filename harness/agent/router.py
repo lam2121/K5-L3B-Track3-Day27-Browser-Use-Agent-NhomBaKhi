@@ -3,14 +3,13 @@ from __future__ import annotations
 
 import re
 
-from harness.runtime.models_catalog import cheapest_chat_model
 from harness.runtime.types import ModelRoute, Snapshot, StepContext
 
 from harness.agent.structure import fold, kind_from_signals, shelf_images  # helper dùng chung (không phải mô-đun lõi)
 
 # Bậc model leo thang (tên phải nằm trong harness/runtime/config/models_allowed.json).
-MID_MODEL = "gemini-3.5-flash-lite"
-STRONG_MODEL = "gemini-3.8-flash"
+MID_MODEL = "gemini-3.8-flash"
+STRONG_MODEL = "gemini-4-hydrogen"
 
 # Nhận diện phòng theo cấu trúc + từ đồng nghĩa (đã bỏ dấu) — không theo thứ tự phòng.
 _ROOM_PATTERNS: tuple[tuple[str, str], ...] = (
@@ -57,9 +56,9 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
 
     Kiểm nhanh: python -m pytest -q tests/public -k Router
 
-    Chiến lược chi phí: playbook trong agent_loop xử lý phần lớn bước với $0; khi phải gọi LLM thì dùng model
-    rẻ nhất, reasoning "low". Leo thang lên 3.5-flash-lite khi lỗi lặp >= 2 / yêu cầu nâng cấp / có alert ở
-    thu ngân; lên 3.8-flash khi lỗi lặp >= 4.
+    Chiến lược "đúng trước, rẻ sau": playbook trong agent_loop xử lý phần lớn bước với $0; khi buộc phải gọi
+    LLM (trang lạ) thì dùng thẳng model mạnh 3.8-flash, reasoning "medium"; leo lên 4-hydrogen khi lỗi lặp >= 2,
+    yêu cầu nâng cấp hoặc có alert ở thu ngân. Vì LLM chỉ là lưới an toàn nên chi phí tăng không đáng kể.
     """
     refs = snapshot.get("refs") or []
     has_alert = bool(snapshot.get("alerts"))
@@ -70,18 +69,16 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     context_id = detect_context(snapshot)
     has_otp_input = any(r.get("autocomplete") == "one-time-code" for r in refs)
 
-    model = cheapest_chat_model()
-    effort = "low"
-    reason = "mặc định: model rẻ nhất (playbook lo phần lớn bước)"
-    if failures >= 4:
-        model, effort, reason = STRONG_MODEL, "low", f"lỗi lặp {failures} → 3.8-flash"
-    elif failures >= 2 or upgrade_requested or (has_alert and context_id == "thu_ngan"):
-        model, effort, reason = MID_MODEL, "low", "rủi ro cao (lỗi lặp / alert thu ngân) → 3.5-flash-lite"
+    model = MID_MODEL
+    effort = "medium"
+    reason = "trang lạ (playbook không chắc) → 3.8-flash ưu tiên đúng"
+    if failures >= 2 or upgrade_requested or (has_alert and context_id == "thu_ngan"):
+        model, effort, reason = STRONG_MODEL, "medium", "rủi ro cao (lỗi lặp / alert thu ngân) → 4-hydrogen"
 
     return {
         "model": model,
         "reasoning_effort": effort,
-        "max_output_tokens": 1200,
+        "max_output_tokens": 4000,
         "temperature": 0.0,
         "send_image": False,
         "use_visual_decision": shelf,
