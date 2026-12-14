@@ -76,12 +76,22 @@ def _sanitize(act: dict[str, Any], snapshot: Snapshot) -> dict[str, Any] | None:
     atype = str(act.get("type") or "")
     if atype not in VALID_TYPES:
         return None
-    if atype in ("fill_ref", "click_ref"):
+    if atype in ("fill_ref", "click_ref", "select_ref", "check_ref"):
         ref = next((r for r in (snapshot.get("refs") or []) if r.get("ref") == act.get("ref")), None)
+        if ref is None and act.get("name"):  # LLM có thể chỉ ghi name → tìm theo name (+region)
+            cands = [r for r in (snapshot.get("refs") or []) if r.get("name") == act.get("name")]
+            if len(cands) > 1 and act.get("region"):
+                cands = [r for r in cands if r.get("region") == act.get("region")] or cands
+            ref = cands[0] if len(cands) == 1 else None
         if ref is not None and ref.get("autocomplete") == "one-time-code":
             return {"type": "request_handoff", "ref": ref["ref"], "name": ref.get("name", ""),
                     "role": ref.get("role", "textbox"), "region": ref.get("region", ""), "field": "otp_code",
                     "reason": "ô mã xác thực của chủ thẻ → bàn giao, không tự nhập"}
+        # Luôn gắn `field` để ctx["form_values"] dùng đúng khoá mà gate kiểm (nhãn lạ vẫn khớp).
+        if ref is not None and not act.get("field"):
+            fld = playbook.infer_field(snapshot, ref)
+            if fld:
+                act["field"] = fld
     return act
 
 

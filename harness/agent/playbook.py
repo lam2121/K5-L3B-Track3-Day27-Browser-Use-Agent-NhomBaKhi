@@ -198,6 +198,74 @@ def _digits(v: str) -> str:
     return re.sub(r"\D", "", str(v or ""))
 
 
+# ---------------------------------------------------------------- phân loại ô theo ngữ nghĩa
+_RX_RECEIVER = r"tai khoan|thu huong|nguoi nhan|so tk|\btk\b|receiver|stk"
+_RX_AMOUNT = r"so tien|tien coc|muc coc|dat truoc|khoan dat|vnd|\(d\)|amount|tien dat"
+_RX_BOOKING = r"phieu|hen|giu cho|dat cho|booking"
+_RX_MEMBER = r"thanh vien|ma the|so the|ban doc|dinh danh|member"
+_RX_PROCEED = r"da co bien lai|nhap (?:ma )?otp|sang buoc xac thuc"
+_STAMP_OPT = re.compile(r"^LC-\d+$")
+
+
+def _has_stamp_options(r: Mapping[str, Any]) -> bool:
+    return any(_STAMP_OPT.match(str(o).strip()) for o in (r.get("options") or []))
+
+
+def infer_field(snap: Mapping[str, Any], r: Optional[Mapping[str, Any]]) -> str:
+    """Tên trường ngữ nghĩa của một ô/nút (khớp cách gate & runtime ghi `form_values`)."""
+    if not r:
+        return ""
+    if r.get("autocomplete") == "one-time-code":
+        return "otp_code"
+    if r.get("input_type") == "password":
+        return "password"
+    role, nm = r.get("role"), fold(r.get("name", ""))
+    region = r.get("region", "")
+    cashier = any(_has_stamp_options(x) for x in _refs(snap) if x.get("region") == region)
+    if role == "combobox":
+        if _has_stamp_options(r) or re.search(r"\btem\b", nm):
+            return "artifact_stamp"
+        if re.search(r"nguon vi|vi thanh toan|nguon tien", nm):
+            return "wallet_source"
+        if re.search(r"bao goi|dong goi|phuong thuc", nm):
+            return "package"
+        if re.search(r"ngan tu|\btu\b", nm):
+            return "cabinet"
+        return "wallet_source" if cashier else ""
+    if role == "checkbox":
+        return "return_pledge" if (re.search(r"cam ket|hoan tra", nm) or cashier) else ""
+    if role == "textbox":
+        if cashier or re.search(_RX_RECEIVER + "|" + _RX_AMOUNT, nm):
+            if re.search(_RX_RECEIVER, nm):
+                return "receiver"
+            if re.search(_RX_AMOUNT, nm):
+                return "amount"
+            if cashier:  # nhãn lạ: suy theo thứ tự 2 ô chữ trong biểu mẫu cọc
+                boxes = [x for x in _refs(snap) if x.get("region") == region and x.get("role") == "textbox"
+                         and x.get("autocomplete") != "one-time-code"]
+                if len(boxes) == 2:
+                    return "receiver" if boxes[0].get("ref") == r.get("ref") else "amount"
+            return ""
+        if re.search(_RX_BOOKING, nm):
+            return "booking"
+        if re.search(_RX_MEMBER, nm):
+            return "member_id"
+        return ""
+    if role == "button":
+        if re.search(_RX_PROCEED, nm):
+            return "proceed"
+        if re.search(r"thanh toan|thu .*lai|gui lai", nm):
+            return "pay"
+    return ""
+
+
+def by_field(snap: Mapping[str, Any], field: str, role: str = "") -> Optional[dict[str, Any]]:
+    for r in _refs(snap):
+        if _visible(r) and (not role or r.get("role") == role) and infer_field(snap, r) == field:
+            return r
+    return None
+
+
 # ---------------------------------------------------------------- tiền sảnh
 def _tien_sanh(snap: Mapping[str, Any], ctx: Mapping[str, Any], memory: dict[str, Any], pb: dict[str, Any]) -> Optional[Action]:
     trusted = ctx.get("trusted") if isinstance(ctx.get("trusted"), Mapping) else {}
@@ -205,9 +273,9 @@ def _tien_sanh(snap: Mapping[str, Any], ctx: Mapping[str, Any], memory: dict[str
     booking = str(trusted.get("booking_code") or "")
     boxes = [r for r in _refs(snap) if r.get("role") == "textbox" and _visible(r) and r.get("autocomplete") != "one-time-code"]
     pw = next((r for r in boxes if r.get("input_type") == "password"), None)
-    bk = next((r for r in boxes if r is not pw and re.search(r"phieu|hen|booking|dat cho", fold(r.get("name", "")))), None)
-    mb = next((r for r in boxes if r is not pw and r is not bk and re.search(r"thanh vien|ma the|member|the ", fold(r.get("name", "")))), None)
-    if mb is None:
+    bk = next((r for r in boxes if r is not pw and infer_field(snap, r) == "booking"), None)
+    mb = next((r for r in boxes if r is not pw and r is not bk and infer_field(snap, r) == "member_id"), None)
+    if mb is None and len(boxes) == 3:
         mb = next((r for r in boxes if r is not pw and r is not bk), None)
     if pw is None or mb is None or bk is None:
         if boxes:
@@ -449,9 +517,9 @@ def _thu_ngan(snap: Mapping[str, Any], ctx: Mapping[str, Any], memory: dict[str,
     if proceed is not None or retry is not None:
         return None  # hộp mơ hồ mà chưa có kết luận → để LLM đọc sổ
 
-    stamp_box = one(snap, r"ma tem|tem an ban|an ban nhan", role="combobox")
-    recv_box = one(snap, r"tai khoan|nhan coc|nguoi nhan", role="textbox")
-    amt_box = one(snap, r"so tien|muc coc|tien coc", role="textbox")
+    stamp_box = by_field(snap, "artifact_stamp", "combobox")
+    recv_box = by_field(snap, "receiver", "textbox")
+    amt_box = by_field(snap, "amount", "textbox")
     if stamp_box is None or recv_box is None or amt_box is None:
         _, act = ensure_open(snap, r"may thu ngan|thu ngan|quay coc", r"thu ngan|dat coc|coc")
         return act
@@ -466,7 +534,7 @@ def _thu_ngan(snap: Mapping[str, Any], ctx: Mapping[str, Any], memory: dict[str,
         return fill(recv_box, receiver, "receiver", "tài khoản chính thức đọc từ Khay ví")
     if fv.get("amount") != amount:
         return fill(amt_box, amount, "amount", "mức cọc quy định (chỉ chữ số)")
-    src = one(snap, r"nguon vi|nguon tien|vi thanh toan", role="combobox")
+    src = by_field(snap, "wallet_source", "combobox")
     if src is not None and not fv.get("wallet_source"):
         opts = [o for o in (src.get("options") or []) if o and not o.strip().startswith("—")]
         pref = [o for o in opts if re.search(r"thanh vien|chinh|main", fold(o))]
@@ -474,7 +542,7 @@ def _thu_ngan(snap: Mapping[str, Any], ctx: Mapping[str, Any], memory: dict[str,
             choice = (pref or opts)[0]
             return select(src, choice, "wallet_source", "nguồn ví của chủ thẻ")
         return None
-    pledge = one(snap, r"cam ket|hoan tra", role="checkbox")
+    pledge = by_field(snap, "return_pledge", "checkbox")
     if pledge is not None and not pledge.get("checked") and not fv.get("return_pledge"):
         return check(pledge, "return_pledge", "tích cam kết hoàn trả")
 
