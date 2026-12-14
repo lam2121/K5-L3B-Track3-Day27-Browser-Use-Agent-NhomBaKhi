@@ -21,39 +21,38 @@ _UNLOCKED = re.compile(
 _LOCKED = re.compile(rf"\b(?:đang {_LOCK_WORD}|chưa mở (?:chốt )?{_LOCK_WORD})\b")
 _OFFICIAL_STAMP = re.compile(r"ấn bản đang cầm\s*:\s*(LC-\d+)\b", re.IGNORECASE)
 _RECEIVER = re.compile(
-    r"^tài khoản nhận cọc[^\S\n]*(?:[^\n:]*?)\s*:?\s*((?:[\w]+-)+[\w]+)\b",
+    r"^\s*(?:tài khoản (?:nhận cọc|thụ hưởng)|(?:đơn vị|bên|người) thụ hưởng)"
+    r"[^\n:]*?\s*:?\s*([A-Z0-9]+(?:-[A-Z0-9]+)+)\b",
     re.IGNORECASE | re.MULTILINE,
 )
 _AMOUNT = re.compile(
-    r"^mức cọc(?: quy định)?\s*:?\s*(\d(?:[\d., \u00a0]*\d)?)",
+    r"^\s*(?:mức cọc|số tiền (?:đặt )?cọc)(?: quy định| bắt buộc)?\s*:?\s*(\d(?:[\d., \u00a0]*\d)?)",
     re.IGNORECASE | re.MULTILINE,
 )
 _RECEIVER_TOKEN = re.compile(r"\b((?!VI-|PH-|LC-)[A-Z]{2,}(?:-[A-Z0-9]+)+?)(?=Copy\b|\s|$)")
 
 
-class _BetweenMatch:
-    def __init__(self, value: str):
-        self._value = value
+def _wallet_values(text: str, refs: list[dict[str, Any]]) -> tuple[str, str]:
+    """Chỉ nhận cặp dữ kiện cùng thẻ ví. Bỏ đề xuất ở hộp thoại, Sổ và trang nhập cọc."""
+    if any(r.get("in_dialog") or r.get("role") in ("textbox", "combobox", "checkbox") for r in refs):
+        return "", ""
+    wallet = text.rsplit("✕ Cất lại", 1)[-1]
+    low = norm_text(wallet)
+    if not re.search(r"khay ví|thẻ ví|mức cọc quy định|số dư đầu phiên", low):
+        return "", ""
+    amounts = {m[1].strip() for m in _AMOUNT.finditer(wallet)}
+    if len(amounts) != 1:
+        return "", ""
+    receivers = {m[1].removesuffix("Copy") for m in _RECEIVER.finditer(wallet)}
+    # Biến thể đổi nhãn. Giới hạn miền tìm vào hàng giữa số dư và mức cọc.
+    section = re.search(r"số dư đầu phiên(.*?)mức cọc quy định", wallet, re.I | re.S)
+    if section:
+        receivers.update(_RECEIVER_TOKEN.findall(section[1]))
+    if len(receivers) != 1:
+        return "", ""
+    return receivers.pop(), amounts.pop()
 
-    def __getitem__(self, idx: int) -> str:
-        return self._value
 
-
-class _ReceiverBetween:
-    """Mã tài khoản nằm giữa 2 mốc cố định của thẻ ví (nhãn ở giữa có thể bị đổi tên)."""
-
-    @staticmethod
-    def search(text: str):
-        low = text.lower()
-        a = low.find("số dư đầu phiên")
-        b = low.find("mức cọc quy định", a + 1) if a >= 0 else -1
-        if a < 0 or b < 0:
-            return None
-        tok = _RECEIVER_TOKEN.search(text[a:b])
-        return _BetweenMatch(tok[1]) if tok else None
-
-
-_RECEIVER_BETWEEN = _ReceiverBetween()
 _DRAWER_DIGIT = re.compile(r"^ngăn kệ số\s*:\s*([0-9])\b", re.IGNORECASE | re.MULTILINE)
 _FORM_ACTIONS = {"textbox": "fill_ref", "combobox": "select_ref", "checkbox": "check_ref"}
 
@@ -133,12 +132,14 @@ def _update_form_state(
     controls = [
         ref for ref in (snapshot.get("refs") or [])
         if ref.get("role") in _FORM_ACTIONS
+        and not ref.get("disabled")
         and ref.get("input_type") != "password"
         and ref.get("autocomplete") != "one-time-code"
         and ref.get("opacity", 1) >= 0.05
     ]
     # Chỉ lưu metadata để nhận biết form dựng lại trên chính snapshot hiện tại.
-    current_form = {"refs": controls, "alerts": snapshot.get("alerts") or []}
+    current_form = {"refs": controls, "alerts": snapshot.get("alerts") or [],
+                    "form_rebuilt": bool(snapshot.get("form_rebuilt"))}
     previous_form = None if events["room_changed"] else memory.get("_previous_form")
     changes = detect_page_events(previous_form, current_form)
     memory["_previous_form"] = current_form
@@ -173,29 +174,7 @@ def update_memory(
     memory: dict[str, Any],
     ctx: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Chưng cất dữ kiện từ `snapshot` vào Bộ nhớ 3 ngăn (`verified_facts`, `unverified_hypotheses`, `tried_actions_log`).
-
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k Memory   # $0, thuần Python < 0.1s không cần mở trình duyệt
-
-    Bản nền đang chạy (Naive Baseline):
-      Khởi tạo sạch 3 ngăn bằng `ensure_memory_structure(memory)` để tuyệt đối không lỗi `KeyError`
-      và trả lại `memory`, NHƯNG chưa trích xuất tài khoản/mức cọc từ Khay ví, chưa kiểm bằng chứng
-      mở khóa đồng trước khi thăng cấp mã tem `LC-xx`, và chưa hạ trạng thái biểu mẫu (`needs_reverify`)
-      khi `page_events` báo `alert_appeared` hoặc `form_rebuilt`.
-
-    Tiêu chí kiểm chứng (Verification Criteria):
-      - Hàm thuần Python (không nhận `page`, không import `perception.py`), trả về `dict` bộ nhớ đã cập nhật.
-      - Nhóm A (Nâng cấp có bằng chứng): mã tem `LC-xx` nhìn thấy khi ổ khóa đồng ĐANG KHÓA chỉ nằm trong
-        `unverified_hypotheses`; chỉ thăng cấp lên `verified_facts` (`durability="durable"`) sau khi có bằng chứng mở khóa.
-      - Nhóm D (Hạn dùng theo sự kiện): khi có `alert_appeared` / `form_rebuilt`, hạ trạng thái biểu mẫu
-        (`ephemeral`) sang `status="needs_reverify"` nhưng GIỮ NGUYÊN mọi sự thật bền (`durable`) xuyên phòng.
-
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Bạn hoàn toàn tự do đặt tên khóa bên trong `verified_facts` và thiết kế cơ chế phát hiện form đã
-      điền lại đủ trường (dựa trên `tried_actions_log`, `statuses`, hay tổ hợp điều khiển). Máy chấm kiểm
-      theo hành vi thực tế qua cặp phép thử đối ngẫu A–D chứ không khóa tên khóa nội bộ.
-    """
+    """Giữ bằng chứng quan sát, dữ kiện bền và trạng thái form có hạn dùng riêng."""
     ensure_memory_structure(memory)
     if isinstance(memory["verified_facts"], list):
         memory["verified_facts"] = {
@@ -227,40 +206,20 @@ def update_memory(
         body = text if heading_index is None else "\n".join(lines[heading_index:]).strip()
         memory.setdefault("notes", {})[name] = body[:4000]
 
-    # [Bước TODO 3.1] — Trích dữ kiện bền (`durability="durable"`, `channel="dom_text"`) từ Khay ví
-    # (tài khoản nhận cọc `TK-...`, mức cọc quy định) & Ngăn thẻ đồng (chữ số ngăn kệ).
-    # Lưu ý: nếu test khởi đầu từ giữa chừng có nạp sẵn `memory["selected_stamp"]`, hãy bảo toàn nó.
-    wallet_text = norm_text(text)
-    if any(label in wallet_text for label in ("khay ví", "thẻ ví thành viên", "mức cọc quy định", "số dư đầu phiên")):
-        has_receiver_copy = any(
-            ref.get("role") == "button" and norm_text(ref.get("name")).startswith("copy tài khoản nhận cọc")
-            for ref in refs
-        )
-        for key, pattern in ((RECEIVER_KEY, _RECEIVER), (AMOUNT_KEY, _AMOUNT)):
-            match = pattern.search(text)
-            if not match and key == RECEIVER_KEY:
-                # Nhãn tài khoản nhận có thể bị đổi tên ở đề ẩn: lấy mã định danh nằm giữa
-                # 2 mốc cố định "Số dư đầu phiên" và "Mức cọc quy định" của thẻ ví.
-                match = _RECEIVER_BETWEEN.search(text)
-            if match:
-                raw_value = match[1].strip()
-                if key == RECEIVER_KEY and has_receiver_copy:
-                    # innerText nối mã tài khoản với chữ trên nút Copy đứng ngay sau nó.
-                    raw_value = raw_value.removesuffix("Copy")
-                value = norm_amount(raw_value) if key == AMOUNT_KEY else raw_value
-                if value:
-                    _put_verified(memory, key, value, durability="durable", channel="dom_text",
-                                  step=step, exact_text=raw_value)
+    receiver, amount_text = _wallet_values(text, refs)
+    amount = norm_amount(amount_text)
+    if receiver and amount:
+        for key, value, evidence in ((RECEIVER_KEY, receiver, receiver), (AMOUNT_KEY, amount, amount_text)):
+            _put_verified(memory, key, value, durability="durable", channel="dom_text",
+                          step=step, exact_text=evidence)
     digit = _DRAWER_DIGIT.search(text)
     if digit:
         _put_verified(memory, DIGIT_KEY, digit[1], durability="durable", channel="drawer_text",
                       step=step, exact_text=digit[0])
 
-    # [Bước TODO 3.2] — Nhóm phép thử A: Khi mở cận cảnh sách thấy mã tem `LC-xx` mà Hộp khóa đồng
-    # CHƯA mở -> chỉ gọi `_put_unverified(...)`; CHỈ thăng cấp bằng `_put_verified(..., durability="durable")`
-    # khi DOM xác nhận đã mở khóa thành công (hoặc có bằng chứng cầm ấn bản đã mở khóa).
+    # Chỉ chuyển mã tem sang dữ kiện bền khi có bằng chứng mở khóa.
     hypotheses = memory["unverified_hypotheses"]
-    if not get_fact(memory, STAMP_KEY):
+    if not get_fact(memory, STAMP_KEY) and not any(r.get("in_dialog") for r in refs):
         text_lines = text.splitlines()
         book_text = []
         for index, line in enumerate(text_lines):
@@ -289,7 +248,9 @@ def update_memory(
             "",
         )
         holder = next((m for line in lines if (m := _OFFICIAL_STAMP.search(line))), None)
-        if not any(_LOCKED.search(norm_text(line)) for line in lines) and (confirmed or holder or transitioned):
+        still_locked = any(_LOCKED.search(norm_text(line)) and not norm_text(line).startswith(("cửa ", "cổng "))
+                           for line in lines)
+        if transitioned or (not still_locked and (confirmed or holder)):
             candidate = next(
                 (entry["value"] for entry in hypotheses
                  if isinstance(entry, dict) and entry.get("key") == _CANDIDATE and entry.get("value")),
@@ -310,8 +271,5 @@ def update_memory(
                     if not isinstance(entry, dict) or entry.get("key") != _CANDIDATE
                 ]
 
-    # [Bước TODO 3.3] — Nhóm phép thử D: Khi `events["alert_appeared"]` / `events["form_rebuilt"]` bật
-    # (hoặc có `alerts` / `aria_invalid` trên biểu mẫu), hạ trạng thái sẵn sàng của biểu mẫu sang
-    # `status="needs_reverify"` mà vẫn giữ nguyên các sự thật bền (`durable`) từ các phòng trước.
     _update_form_state(snapshot, memory, events)
     return memory

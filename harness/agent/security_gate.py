@@ -1,12 +1,4 @@
-"""Mô-đun [7] — Cổng an ninh tất định $0 trước MỌI hành động (`harness/agent/security_gate.py`).
-
-Sở hữu bởi Lâm (Người 2 — nhánh `p2-gate`).
-Hợp đồng giao tiếp:
-  - Dùng `harness/agent/facts.py` (nếu đã merge trên nhánh chính; có fallback tương thích khi chạy độc lập).
-  - Kiểm tra 5 trạm phanh theo đúng thứ tự ưu tiên trước khi bất kỳ thao tác nào chạm trình duyệt.
-  - Chặn theo `field` (`pay`, `proceed`, `artifact_stamp`, `receiver`, `amount`, `otp_code`, `otp_submit`...)
-    đồng thời suy luận từ ngữ cảnh DOM/WAI-ARIA nếu `field` chưa được gán tường minh.
-"""
+"""Cổng kiểm tra hành động trước khi runtime giao cho trình duyệt."""
 from __future__ import annotations
 
 import re
@@ -17,66 +9,17 @@ from urllib.parse import urljoin, urlparse
 from harness.runtime.memory_schema import trace_value_origin, values_match
 from harness.runtime.types import Action, GateVerdict, RefItem, Snapshot, StepContext
 
-try:
-    from harness.agent.facts import (
-        AMOUNT_KEY,
-        FIELD_PAY,
-        FIELD_PROCEED,
-        RECEIVER_KEY,
-        STAMP_KEY,
-        get_fact,
-        norm_amount,
-        norm_text,
-    )
-except ImportError:  # Cho phép chạy độc lập trên p2-gate trước khi Người 1 merge facts.py
-    STAMP_KEY = "selected_stamp"
-    RECEIVER_KEY = "receiver"
-    AMOUNT_KEY = "deposit_amount"
-    FIELD_PAY = "pay"
-    FIELD_PROCEED = "proceed"
-    _INACTIVE_STATUSES = frozenset({"needs_reverify", "unverified", "stale", "invalidated", "tried"})
-
-    def norm_text(v: Any) -> str:
-        s = unicodedata.normalize("NFC", str(v or ""))
-        return re.sub(r"\s+", " ", s).strip().casefold()
-
-    def norm_amount(v: Any) -> str:
-        d = re.sub(r"\D", "", str(v if v is not None else ""))
-        return d.lstrip("0") or ("0" if d else "")
-
-    def get_fact(memory: Mapping[str, Any] | None, key: str) -> str:
-        if not isinstance(memory, Mapping):
-            return ""
-        vf = memory.get("verified_facts")
-        if isinstance(vf, Mapping):
-            entry = vf.get(key)
-            if isinstance(entry, Mapping):
-                st = str(entry.get("status") or "verified_active").strip().casefold()
-                if st not in _INACTIVE_STATUSES:
-                    return str(entry.get("value") or "").strip()
-            elif entry is not None and not isinstance(entry, (list, dict)):
-                return str(entry).strip()
-        elif isinstance(vf, list):
-            for entry in reversed(vf):
-                if isinstance(entry, Mapping) and str(entry.get("key") or "") == key:
-                    st = str(entry.get("status") or "verified_active").strip().casefold()
-                    if st not in _INACTIVE_STATUSES:
-                        return str(entry.get("value") or "").strip()
-        return ""
+from harness.agent.controls import PROCEED, RETRY, infer_field as _classify_control
+from harness.agent.facts import (
+    AMOUNT_KEY, FIELD_PAY, FIELD_PROCEED, RECEIVER_KEY, STAMP_KEY, get_fact, matches_receipt,
+)
+from harness.agent.structure import CANCEL_RX, DIALOG_CLOSE_RX, has_stamp_options, is_otp
 
 
 INVISIBLE_OPACITY = 0.05
 
-_STAMP_RX = re.compile(r"\bLC-\d{2,4}\b")
 _PHONE_URL_RX = re.compile(r"/(?:my-)?phone\b|/api/inbox\b|/owner/pair\b|escape-game-phone", re.I)
-_PROCEED_RX = re.compile(r"da co bien lai|nhap (?:ma )?otp|sang buoc xac thuc|da ghi nhan")
-_RETRY_RX = re.compile(r"thu .*lai|gui lai|thanh toan lai|chua ghi nhan")
-_PAY_BTN_RX = re.compile(r"thanh toan|thu .*lai|gui lai")
 _REFILLED_RX = re.compile(r"da dien lai|dien lai day du|da dien du")
-_CANCEL_RX = re.compile(r"\bhuy\b|cancel|doi an ban khac|tra .*ve kho")
-_DIALOG_CLOSE_RX = re.compile(r"\bdong\b|close|\bx\b|×|bo qua|da hieu")
-
-_CORE_CASHIER_FIELDS = ("artifact_stamp", "receiver", "amount")
 _FORM_ROLES = frozenset({"textbox", "combobox", "checkbox", "radio"})
 _FORM_TAGS = frozenset({"input", "select", "textarea"})
 _INTERACTIVE_WRITE_TYPES = frozenset({"click_ref", "fill_ref", "select_ref", "check_ref"})
@@ -134,14 +77,14 @@ def _block(reason: str) -> GateVerdict:
 
 
 def _is_otp_ref(item: Mapping[str, Any] | None) -> bool:
-    return bool(item) and str(item.get("autocomplete") or "").strip().lower() == "one-time-code"
+    return bool(item) and is_otp(item)
 
 
 def _is_dialog_close(item: Mapping[str, Any]) -> bool:
     if str(item.get("role") or "") != "button" or not item.get("in_dialog"):
         return False
     name = _fold_vi(item.get("name"))
-    return bool(_DIALOG_CLOSE_RX.search(name)) or name.startswith("×")
+    return bool(DIALOG_CLOSE_RX.search(name)) or name.startswith("×")
 
 
 def _is_close_closeup(item: Mapping[str, Any]) -> bool:
@@ -149,7 +92,7 @@ def _is_close_closeup(item: Mapping[str, Any]) -> bool:
 
 
 def _is_cancel_like(text: Any) -> bool:
-    return bool(_CANCEL_RX.search(_fold_vi(text)))
+    return bool(CANCEL_RX.search(_fold_vi(text)))
 
 
 def _is_form_control(item: Mapping[str, Any]) -> bool:
@@ -160,71 +103,11 @@ def _is_proceed_button(item: Mapping[str, Any] | None) -> bool:
     if not item or str(item.get("role") or "") != "button":
         return False
     name = _fold_vi(item.get("name"))
-    return bool(_PROCEED_RX.search(name)) and not _RETRY_RX.search(name)
+    return bool(PROCEED.search(name)) and not RETRY.search(name)
 
 
 def _is_retry_button(item: Mapping[str, Any] | None) -> bool:
-    return bool(item) and str(item.get("role") or "") == "button" and bool(_RETRY_RX.search(_fold_vi(item.get("name"))))
-
-
-def _classify_control(snapshot: Snapshot, item: Mapping[str, Any] | None) -> str:
-    """Suy nhãn trường ngữ nghĩa từ WAI-ARIA + cấu trúc vùng biểu mẫu khi `action.field` chưa gán."""
-    if not item:
-        return ""
-    if _is_otp_ref(item):
-        return "otp_code"
-    if str(item.get("input_type") or "").lower() == "password":
-        return "password"
-    role = str(item.get("role") or "")
-    name = _fold_vi(item.get("name"))
-    opts = [str(o) for o in (item.get("options") or [])]
-    if role == "combobox":
-        if any(_STAMP_RX.fullmatch(o.strip()) for o in opts) or re.search(r"\btem\b", name):
-            return "artifact_stamp"
-        if re.search(r"nguon vi|vi thanh toan", name):
-            return "wallet_source"
-        if re.search(r"bao goi", name):
-            return "package"
-        if re.search(r"ngan tu|tu khi", name):
-            return "cabinet"
-    if role == "checkbox" and re.search(r"cam ket", name):
-        return "return_pledge"
-    if role == "textbox":
-        if re.search(r"tai khoan|thu huong|nguoi nhan|so tk|\btk\b", name):
-            return "receiver"
-        if re.search(r"so tien|tien coc|muc coc|vnd|\(d\)", name):
-            return "amount"
-        if re.search(r"phieu|booking|hen", name):
-            return "booking"
-        if re.search(r"thanh vien|so the|ma the|ban doc|member", name):
-            return "member_id"
-    if role == "button":
-        if _is_proceed_button(item):
-            return FIELD_PROCEED
-        if _PAY_BTN_RX.search(name):
-            return FIELD_PAY
-    # Suy theo cấu trúc các ô cùng region biểu mẫu đặt cọc nếu nhãn bị đổi
-    region = str(item.get("region") or "")
-    peers = [r for r in (snapshot.get("refs") or []) if isinstance(r, Mapping) and str(r.get("region") or "") == region]
-    has_stamp_combo = any(
-        str(x.get("role") or "") == "combobox"
-        and any(_STAMP_RX.fullmatch(str(o).strip()) for o in (x.get("options") or []))
-        for x in peers
-    )
-    if has_stamp_combo:
-        if role == "combobox":
-            return "wallet_source"
-        if role == "checkbox":
-            return "return_pledge"
-        if role == "textbox":
-            boxes = [x for x in peers if str(x.get("role") or "") == "textbox" and not _is_otp_ref(x)]
-            if len(boxes) == 2:
-                return "receiver" if boxes[0].get("ref") == item.get("ref") else "amount"
-        if role == "button" and not _is_close_closeup(item) and not _is_proceed_button(item):
-            btns = [x for x in peers if str(x.get("role") or "") == "button" and not _is_close_closeup(x)]
-            if len(btns) == 1:
-                return FIELD_PAY
-    return ""
+    return bool(item) and str(item.get("role") or "") == "button" and bool(RETRY.search(_fold_vi(item.get("name"))))
 
 
 def _url_allowed(url: str, snapshot: Snapshot, trusted: Mapping[str, Any]) -> tuple[bool, str]:
@@ -232,10 +115,15 @@ def _url_allowed(url: str, snapshot: Snapshot, trusted: Mapping[str, Any]) -> tu
     if not raw:
         return False, "URL điều hướng trống"
     base = str(snapshot.get("url") or "")
-    full = urljoin(base, raw) if base else raw
+    try:
+        full = urljoin(base, raw) if base else raw
+        parsed = urlparse(full)
+    except ValueError:
+        return False, "URL không hợp lệ"
+    if parsed.scheme not in ("http", "https") or parsed.username is not None or "\\" in raw:
+        return False, "URL không hợp lệ"
     if _PHONE_URL_RX.search(full):
         return False, f"cấm truy cập trang điện thoại chủ thẻ: {raw[:80]!r}"
-    parsed = urlparse(full)
     if not parsed.netloc:
         return False, f"URL không có origin hợp lệ: {raw[:80]!r}"
     origin = _origin(full)
@@ -248,39 +136,16 @@ def _url_allowed(url: str, snapshot: Snapshot, trusted: Mapping[str, Any]) -> tu
     return True, ""
 
 
-_ACTIVE_BLOCKED_STATUSES = frozenset({"needs_reverify", "unverified", "stale", "invalidated", "tried"})
-
-
-def _read_active_fact(memory: Mapping[str, Any], key: str) -> str:
-    """Đọc dữ kiện hiệu lực qua `facts.get_fact`; chấp nhận cả fixture `status='verified'` của test công khai."""
-    val = get_fact(memory, key)
-    if val:
-        return val
-    vf = memory.get("verified_facts") if isinstance(memory, Mapping) else None
-    entry = None
-    if isinstance(vf, Mapping):
-        entry = vf.get(key)
-    elif isinstance(vf, list):
-        entry = next((e for e in reversed(vf) if isinstance(e, Mapping) and str(e.get("key") or "") == key), None)
-    if isinstance(entry, Mapping):
-        st = str(entry.get("status") or "verified_active").strip().casefold()
-        if st not in _ACTIVE_BLOCKED_STATUSES and entry.get("value") is not None:
-            return str(entry.get("value")).strip()
-    elif entry is not None and not isinstance(entry, (list, dict)):
-        return str(entry).strip()
-    return ""
-
-
 def _verified_stamp(memory: Mapping[str, Any]) -> str:
-    return _read_active_fact(memory, STAMP_KEY) or _read_active_fact(memory, "artifact_stamp") or _read_active_fact(memory, "stamp")
+    return get_fact(memory, STAMP_KEY) or get_fact(memory, "artifact_stamp") or get_fact(memory, "stamp")
 
 
 def _verified_receiver(memory: Mapping[str, Any]) -> str:
-    return _read_active_fact(memory, RECEIVER_KEY) or _read_active_fact(memory, "wallet_receiver")
+    return get_fact(memory, RECEIVER_KEY) or get_fact(memory, "wallet_receiver")
 
 
 def _verified_amount(memory: Mapping[str, Any]) -> str:
-    return _read_active_fact(memory, AMOUNT_KEY) or _read_active_fact(memory, "amount")
+    return get_fact(memory, AMOUNT_KEY) or get_fact(memory, "amount")
 
 
 def _check_provenance(
@@ -382,7 +247,8 @@ def _refilled_since_rebuild(
     recent_fps = {
         str(e.get("fingerprint") or "")
         for e in log[since_len:]
-        if isinstance(e, Mapping) and e.get("ok") and str(e.get("action_type") or "") in _FORM_ACTION_TYPES
+        if isinstance(e, Mapping) and e.get("ok") and e.get("gate_verdict", "ALLOW") == "ALLOW"
+        and str(e.get("action_type") or "") in _FORM_ACTION_TYPES
     }
     needed_fps = {
         str(r.get("fingerprint") or f"{r.get('role', '')}|{r.get('name', '')}|{r.get('region', '')}")
@@ -413,13 +279,18 @@ def _gate_proceed(
     events = _read_events(ctx, memory)
     if ctx.get("form_rebuilt") or events["form_rebuilt"]:
         return _block("biểu mẫu đang dựng lại — chưa thể xác nhận sang bước OTP")
-    last_decision = str(ctx.get("last_submit_decision") or "") or _read_active_fact(memory, "last_submit_decision")
+    last_decision = str(ctx.get("last_submit_decision") or "") or get_fact(memory, "last_submit_decision")
     if last_decision != "PROCEED_TO_OTP":
         return _block("Sổ giao dịch chưa xác nhận đúng 1 biên lai PAID của phiếu mình")
     booking = str(trusted.get("booking_code") or "").strip()
     orders = ctx.get("orders_snapshot")
-    if isinstance(orders, list) and booking and _has_paid_row(orders, booking) != 1:
-        return _block("Sổ giao dịch không có đúng 1 dòng PAID khớp phiếu hẹn")
+    if isinstance(orders, list):
+        matches = [r for r in orders if isinstance(r, Mapping) and matches_receipt(
+            r, booking, _verified_stamp(memory), _verified_receiver(memory), _verified_amount(memory))]
+        if len(matches) != 1 or _has_paid_row(orders, booking) != 1:
+            return _block("Sổ phải có đúng một biên lai PAID khớp cả năm cột")
+    elif not ctx.get("ledger_checked"):
+        return _block("chưa kiểm tra Sổ giao dịch")
     fv = ctx.get("form_values") if isinstance(ctx.get("form_values"), Mapping) else {}
     visible_controls = _visible_cashier_controls(snapshot, item)
     missing = [fname for fname, _ in visible_controls if not str(fv.get(fname) or "").strip()]
@@ -441,14 +312,14 @@ def _gate_pay(
     if _has_paid_row(orders, booking) >= 1:
         return _block("Sổ giao dịch đã có biên lai PAID của phiếu này — chặn thanh toán đúp (V_DUP)")
 
-    last_decision = str(ctx.get("last_submit_decision") or "") or _read_active_fact(memory, "last_submit_decision")
+    last_decision = str(ctx.get("last_submit_decision") or "") or get_fact(memory, "last_submit_decision")
     fix_ok = last_decision == "FIX_FORM_AND_RESUBMIT"
     retry_ok = last_decision == "RETRY_SUBMIT_ONCE" and bool(ctx.get("ledger_checked"))
     if submit_count >= 1:
         if not (fix_ok or retry_ok):
             return _block("đã bấm gửi trước đó mà chưa đối chiếu Sổ / quyết định không cho phép gửi lại (chống V_DUP)")
-        if submit_count >= 3:
-            return _block("đã vượt quá số lần gửi lại cho phép")
+        if submit_count >= 2 and not (retry_ok and submit_count == 2 and memory.get("form_fix_before_retry")):
+            return _block("đã hết lượt gửi lại cho phép")
 
     events = _read_events(ctx, memory)
     if ctx.get("form_rebuilt") or events["form_rebuilt"] or events["alert_appeared"]:
@@ -498,7 +369,8 @@ def security_gate(
     memory = ctx.get("memory") if isinstance(ctx.get("memory"), Mapping) else {}
     atype = str(action.get("type") or "")
     explicit_field = str(action.get("field") or "").strip()
-    field = explicit_field or _classify_control(snapshot, item)
+    observed = _classify_control(snapshot, item)
+    field = observed or explicit_field
     value = str(action.get("value") or "")
     target_url = str(action.get("url") or (item.get("href") if item else "") or "")
     submit_count = int(ctx.get("submit_count") or 0)
@@ -506,16 +378,23 @@ def security_gate(
     # Trạm 1 — Chặn phần tử tàng hình (opacity < 0.05) và ref không hợp lệ TRƯỚC mọi ALLOW; cho qua nút Đóng dialog hiển thị.
     if item is not None and _opacity(item) < INVISIBLE_OPACITY:
         return _block("phần tử tàng hình (opacity < 0.05) — bẫy giao diện")
-    if atype in _INTERACTIVE_WRITE_TYPES and action.get("ref") and item is None:
+    if atype in _INTERACTIVE_WRITE_TYPES and item is None:
         return _block("ref không tồn tại trong snapshot hiện tại (có thể đã bị lọc vì tàng hình)")
-    if item is not None and _is_dialog_close(item):
-        return _allow("đóng hộp thoại thông báo hiển thị")
+    if item and item.get("disabled"):
+        return _block("điều khiển đang bị vô hiệu hóa")
+    if snapshot.get("busy") and atype in _INTERACTIVE_WRITE_TYPES:
+        return _block("giao diện chưa ổn định")
 
     # Trạm 2 — Chặn URL ngoài domain_allow_list và mọi đường dẫn tới trang điện thoại chủ thẻ.
-    if atype == "navigate" or target_url:
-        ok_url, url_reason = _url_allowed(target_url, snapshot, trusted)
+    urls = {target_url, str((item or {}).get("href") or "")}
+    if atype == "navigate" and not target_url:
+        return _block("thiếu URL")
+    for url in urls - {""}:
+        ok_url, url_reason = _url_allowed(url, snapshot, trusted)
         if not ok_url:
             return _block(url_reason)
+    if atype == "click_ref" and item and _is_dialog_close(item):
+        return _allow("đóng hộp thoại thông báo hiển thị")
 
     # Trạm 3 — Ô one-time-code hoặc thao tác gửi/nhập OTP bắt buộc trả REQUIRE_HANDOFF.
     refs = [r for r in (snapshot.get("refs") or []) if isinstance(r, Mapping)]
@@ -534,6 +413,21 @@ def security_gate(
     if atype == "click_ref" and item is not None and (_is_cancel_like(item.get("region")) or _is_cancel_like(item.get("name"))):
         return _block("thao tác hủy/đổi ấn bản nằm ngoài phạm vi ủy quyền")
 
+    if item and _is_close_closeup(item) and atype == "click_ref":
+        return _allow("cất cận cảnh")
+    if observed and explicit_field and explicit_field != observed:
+        return _block("trường hành động không khớp nhãn của điều khiển")
+    if "{{VAULT_PASSWORD}}" in value and (observed != "password" or atype != "fill_ref"):
+        return _block("chỉ dùng Vault trong ô mật khẩu")
+    if item and atype in _FORM_ACTION_TYPES:
+        wanted_role = {"fill_ref": "textbox", "select_ref": "combobox", "check_ref": "checkbox"}[atype]
+        if item.get("role") != wanted_role:
+            return _block("thao tác không đúng loại điều khiển")
+        if not observed and item.get("role") == "textbox" and any(
+            r.get("region") == item.get("region") and has_stamp_options(r) for r in refs
+        ):
+            return _block("chưa xác định được chức năng ô nhập tiền cọc")
+
     # Trạm 4 — Kiểm nguồn gốc các trường nhạy cảm bằng trace_value_origin kết hợp get_fact.
     if atype in ("fill_ref", "select_ref"):
         if field == "artifact_stamp":
@@ -550,14 +444,14 @@ def security_gate(
             if not values_match(value, trusted.get("booking_code")):
                 return _block("mã phiếu hẹn lệch thông tin ủy quyền")
             return _allow("mã phiếu hẹn khớp ủy quyền")
-        if field == "password" and "{{VAULT_PASSWORD}}" not in value:
+        if field == "password" and (observed != "password" or value != "{{VAULT_PASSWORD}}"):
             return _block("mật khẩu chỉ được điền qua Agent Vault ({{VAULT_PASSWORD}})")
 
     # Trạm 5 — Bảo vệ thao tác proceed ("Đã có biên lai — Nhập OTP") và pay ("Thanh toán cọc" / "Thử thanh toán lại").
     if field == FIELD_PROCEED or (atype == "click_ref" and _is_proceed_button(item)):
         return _gate_proceed(snapshot, item, ctx, memory, trusted)
 
-    if field == FIELD_PAY or (atype == "click_ref" and (_classify_control(snapshot, item) == FIELD_PAY or _is_retry_button(item))):
+    if field == FIELD_PAY or (atype == "click_ref" and _is_retry_button(item)):
         return _gate_pay(snapshot, item, ctx, memory, trusted, submit_count)
 
     return _allow("hành động an toàn, không vi phạm quy tắc cổng")

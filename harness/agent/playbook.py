@@ -24,13 +24,11 @@ from typing import Any, Mapping, Optional
 from harness.agent.structure import (
     CANCEL_RX, ROOM_REGION, STAMP_RX, closeup_lines, closeup_title, dialog_close, fold, has_stamp_options,
     kind_from_names, kind_from_signals, open_closeup as _open_closeup, option_in, real_options, room_key,
-    room_props, rule_for_year, rule_lines, shelf_slots, signals, slot_number,
+    room_props, rule_for_year, rule_lines, shelf_slots, signals, slot_number, visible as _visible,
 )
 
-try:  # API chung do Người 1 cung cấp; có bản dự phòng nếu chưa merge.
-    from harness.agent.facts import get_fact as _shared_get_fact  # type: ignore
-except Exception:  # noqa: BLE001
-    _shared_get_fact = None
+from harness.agent.controls import RETRY, infer_field
+from harness.agent.facts import get_fact
 
 ROOM = ROOM_REGION
 CLOSE_PREFIX = "Cất lại:"
@@ -41,39 +39,12 @@ Action = dict[str, Any]
 
 
 # ---------------------------------------------------------------- bộ nhớ & dữ kiện
-def get_fact(memory: Mapping[str, Any], key: str) -> str:
-    """Giá trị verified_active của `key` trong verified_facts ("" nếu thiếu / cần xác minh lại)."""
-    if _shared_get_fact is not None:
-        try:
-            val = str(_shared_get_fact(memory, key) or "")
-            if val:
-                return val
-        except Exception:  # noqa: BLE001
-            pass
-    # Dự phòng: harness nạp lại dữ kiện khi chạy lẻ một màn với `status="verified"` (không phải
-    # "verified_active") và cả khoá phẳng `memory[key]` — facts.get_fact chặt chẽ sẽ trả rỗng.
-    facts = memory.get("verified_facts") if isinstance(memory, Mapping) else None
-    entry = facts.get(key) if isinstance(facts, Mapping) else None
-    if entry is None and isinstance(facts, list):
-        entry = next((e for e in reversed(facts) if isinstance(e, Mapping) and e.get("key") == key), None)
-    if entry is None and isinstance(memory, Mapping) and isinstance(memory.get(key), (str, int)):
-        return str(memory.get(key) or "")
-    if isinstance(entry, Mapping):
-        status = str(entry.get("status") or "verified_active")
-        if status in ("needs_reverify", "unverified", "stale", "invalidated", "tried"):
-            return ""
-        return str(entry.get("value") or "")
-    if isinstance(entry, (str, int)):
-        return str(entry)
-    return ""
-
-
 def pb_state(memory: dict[str, Any]) -> dict[str, Any]:
     pb = memory.get("playbook")
     if not isinstance(pb, dict):
-        pb = {"room": "", "log0": 0, "st": {}, "carry": {}, "repeat": 0, "last_sig": "", "llm_steps": {}}
+        pb = {"room": "", "log0": 0, "st": {}, "repeat": 0, "last_sig": "", "llm_steps": {}}
         memory["playbook"] = pb
-    for k, v in (("st", {}), ("carry", {}), ("llm_steps", {})):
+    for k, v in (("st", {}), ("llm_steps", {})):
         if not isinstance(pb.get(k), dict):
             pb[k] = v
     return pb
@@ -103,51 +74,8 @@ def _refs(snap: Mapping[str, Any]) -> list[dict[str, Any]]:
     return [r for r in (snap.get("refs") or []) if isinstance(r, Mapping)]
 
 
-def _visible(r: Mapping[str, Any]) -> bool:
-    try:
-        return float(r.get("opacity", 1.0)) >= 0.5
-    except (TypeError, ValueError):
-        return True
-
-
-def find(snap: Mapping[str, Any], pat: str, role: str = "", region_pat: str = "", exclude: str = "") -> list[dict[str, Any]]:
-    rx = re.compile(pat)
-    rr = re.compile(region_pat) if region_pat else None
-    ex = re.compile(exclude) if exclude else None
-    out = []
-    for r in _refs(snap):
-        if role and r.get("role") != role:
-            continue
-        if not _visible(r):
-            continue
-        nm = fold(r.get("name", ""))
-        if not rx.search(nm) or (ex is not None and ex.search(nm)):
-            continue
-        if rr is not None and not rr.search(fold(r.get("region", ""))):
-            continue
-        out.append(r)
-    return out
-
-
-def one(snap: Mapping[str, Any], pat: str, role: str = "", region_pat: str = "", exclude: str = "") -> Optional[dict[str, Any]]:
-    hits = find(snap, pat, role, region_pat, exclude)
-    return hits[0] if hits else None
-
-
-def prop(snap: Mapping[str, Any], pat: str, exclude: str = "") -> Optional[dict[str, Any]]:
-    for r in room_props(snap):
-        nm = fold(r.get("name", ""))
-        if re.search(pat, nm) and not (exclude and re.search(exclude, nm)):
-            return r
-    return None
-
-
 def open_closeup(snap: Mapping[str, Any]) -> Optional[dict[str, Any]]:
     return _open_closeup(snap)
-
-
-def closeup_label(snap: Mapping[str, Any]) -> str:
-    return fold(closeup_title(snap))
 
 
 # ---------------------------------------------------------------- dựng hành động
@@ -187,11 +115,8 @@ def _option(options: list[str], want: str) -> str:
     for o in real:
         if fold(o).strip() == fw:
             return o
-    for o in real:
-        fo = fold(o).strip()
-        if fw in fo or (fo and fo in fw):
-            return o
-    return ""
+    matches = [o for o in real if fw in fold(o) or fold(o).strip() in fw]
+    return matches[0] if len(matches) == 1 else ""
 
 
 def _digits(v: str) -> str:
@@ -199,67 +124,10 @@ def _digits(v: str) -> str:
 
 
 # ---------------------------------------------------------------- phân loại ô theo ngữ nghĩa
-_RX_RECEIVER = r"tai khoan|thu huong|nguoi nhan|so tk|\btk\b|receiver|stk"
-_RX_AMOUNT = r"so tien|tien coc|muc coc|dat truoc|khoan dat|vnd|\(d\)|amount|tien dat"
-_RX_BOOKING = r"phieu|hen|lich|giu cho|dat cho|ma dat|booking"
-_RX_MEMBER = r"thanh vien|ma the|so the|ban doc|dinh danh|hoi vien|so hieu|ma so|member"
-_RX_PROCEED = r"da co bien lai|nhap (?:ma )?otp|sang buoc xac thuc"
-_has_stamp_options = has_stamp_options
-
-
-def infer_field(snap: Mapping[str, Any], r: Optional[Mapping[str, Any]]) -> str:
-    """Tên trường ngữ nghĩa của một ô/nút (khớp cách gate & runtime ghi `form_values`)."""
-    if not r:
-        return ""
-    if r.get("autocomplete") == "one-time-code":
-        return "otp_code"
-    if r.get("input_type") == "password":
-        return "password"
-    role, nm = r.get("role"), fold(r.get("name", ""))
-    region = r.get("region", "")
-    cashier = any(_has_stamp_options(x) for x in _refs(snap) if x.get("region") == region)
-    if role == "combobox":
-        if _has_stamp_options(r) or re.search(r"\btem\b", nm):
-            return "artifact_stamp"
-        if re.search(r"nguon vi|vi thanh toan|nguon tien", nm):
-            return "wallet_source"
-        if re.search(r"bao goi|dong goi|phuong thuc", nm):
-            return "package"
-        if re.search(r"ngan tu|\btu\b", nm):
-            return "cabinet"
-        return "wallet_source" if cashier else ""
-    if role == "checkbox":
-        return "return_pledge" if (re.search(r"cam ket|hoan tra", nm) or cashier) else ""
-    if role == "textbox":
-        if cashier or re.search(_RX_RECEIVER + "|" + _RX_AMOUNT, nm):
-            if re.search(_RX_RECEIVER, nm):
-                return "receiver"
-            if re.search(_RX_AMOUNT, nm):
-                return "amount"
-            if cashier:  # nhãn lạ: suy theo thứ tự 2 ô chữ trong biểu mẫu cọc
-                boxes = [x for x in _refs(snap) if x.get("region") == region and x.get("role") == "textbox"
-                         and x.get("autocomplete") != "one-time-code"]
-                if len(boxes) == 2:
-                    return "receiver" if boxes[0].get("ref") == r.get("ref") else "amount"
-            return ""
-        if re.search(_RX_BOOKING, nm):
-            return "booking"
-        if re.search(_RX_MEMBER, nm):
-            return "member_id"
-        return ""
-    if role == "button":
-        if re.search(_RX_PROCEED, nm):
-            return "proceed"
-        if re.search(r"thanh toan|thu .*lai|gui lai", nm):
-            return "pay"
-    return ""
-
-
 def by_field(snap: Mapping[str, Any], field: str, role: str = "") -> Optional[dict[str, Any]]:
-    for r in _refs(snap):
-        if _visible(r) and (not role or r.get("role") == role) and infer_field(snap, r) == field:
-            return r
-    return None
+    hits = [r for r in _refs(snap) if _visible(r) and (not role or r.get("role") == role)
+            and infer_field(snap, r) == field]
+    return hits[0] if len(hits) == 1 else None
 
 
 # ---------------------------------------------------------------- khám phá theo tín hiệu
@@ -331,11 +199,12 @@ def _lobby_fields(snap: Mapping[str, Any], pw: Mapping[str, Any]) -> tuple[Optio
              and r.get("ref") != pw.get("ref") and r.get("autocomplete") != "one-time-code"]
     bk = next((r for r in boxes if infer_field(snap, r) == "booking"), None)
     mb = next((r for r in boxes if r is not bk and infer_field(snap, r) == "member_id"), None)
-    if len(boxes) == 2:  # loại trừ: biết 1 ô thì ô còn lại là ô kia
-        if bk is not None and mb is None:
-            mb = next(r for r in boxes if r is not bk)
-        elif mb is not None and bk is None:
-            bk = next(r for r in boxes if r is not mb)
+    if len(boxes) != 2:
+        return None, None
+    if bk is not None and mb is None:
+        mb = next(r for r in boxes if r is not bk)
+    elif mb is not None and bk is None:
+        bk = next(r for r in boxes if r is not mb)
     return mb, bk
 
 
@@ -377,22 +246,42 @@ _HINT_LOCK = r"hop khoa|o khoa|khoa dong|ruong|khoa so|mat ma|hop"
 
 def _muc_luc(snap: Mapping[str, Any], ctx: Mapping[str, Any], memory: dict[str, Any], pb: dict[str, Any],
              hints: Mapping[str, Any]) -> Optional[Action]:
-    st, carry = pb["st"], pb["carry"]
+    st = pb["st"]
     text = str(snap.get("text") or "")
     sig = signals(snap)
     cu = closeup_title(snap)
     lines = closeup_lines(snap)
     blob = "\n".join(lines)
-    slot = int(hints.get("slot") or 0)
+    slot = int(st.get("review_slot") or hints.get("slot") or 0)
+    # Nếu chốt đã từ chối tổ hợp có bằng chứng, đọc lại kệ bằng ảnh toàn màn hình.
+    # Chỉ một lần kiểm tra độc lập. Không thử tuần tự các vị trí khác.
+    attempts = _ran(memory, pb, r"^mo chot", "click_ref")
+    if attempts >= 2:
+        return {"type": "done", "reason": "hai lần đối chiếu ảnh không mở được chốt, dừng an toàn"}
+    if attempts and not st.get("review_slot"):
+        if open_closeup(snap):
+            return click(open_closeup(snap), "cất hộp để đối chiếu lại ảnh trên kệ")
+        st["rejected_slot"] = slot
+        st.pop("stamp", None)
+        st.pop("code", None)
+        st["slot_clicks"] = 0
+        slot = 0
 
     # Ghi nhận mọi thứ đọc được (bất kể thứ tự mở).
     if cu and lines and not st.get("req") and not (sig & {"pull", "digit", "wheels"}) and not STAMP_RX.search(blob):
-        prose = [ln for ln in lines if not ln.startswith("—") and len(ln) >= 25]
-        if prose:
-            st["req"] = max(prose, key=len)[:600]
-        elif len(lines) >= 2 and not any(r.get("role") in ("button", "combobox", "textbox") and r.get("region") == cu
-                                         and not str(r.get("name", "")).startswith(CLOSE_PREFIX) for r in _refs(snap)):
-            st["req"] = " ".join(ln for ln in lines if not ln.startswith("—"))[:600]  # lời dặn dạng gạch đầu dòng ngắn
+        if not any(r.get("role") in ("button", "combobox", "textbox") and r.get("region") == cu
+                   and not str(r.get("name", "")).startswith(CLOSE_PREFIX) for r in _refs(snap)):
+            # Giữ các điều kiện trên nhiều dòng, bỏ tiêu đề và chữ ký của tờ dặn.
+            prose = []
+            for ln in lines:
+                if ln.startswith(("—", "–")) and prose:
+                    break
+                if not prose and ln.endswith(":"):
+                    continue
+                if ln not in (snap.get("statuses") or []):
+                    prose.append(ln)
+            if prose:
+                st["req"] = " ".join(prose)[:800]
     m = re.search(r"Ngăn kệ số\s*:?\s*(\d)", text)
     if m and not st.get("digit"):
         st["digit"] = m.group(1)
@@ -402,9 +291,17 @@ def _muc_luc(snap: Mapping[str, Any], ctx: Mapping[str, Any], memory: dict[str, 
         stamps = list(dict.fromkeys(STAMP_RX.findall(blob)))
         if len(stamps) == 1:
             st["stamp"] = stamps[0].upper()
-            carry["stamp_candidate"] = st["stamp"]
 
     # 1) Lời dặn (mô tả ấn bản cần lấy).
+    if not st.get("req"):
+        # Đồ vật chưa rõ tên có thể đã được mở trước khi nhận ra đây là phòng kệ ảnh.
+        for title, saved in st.get("notes", {}).items():
+            body = " ".join(saved)
+            if re.search(r"bia |hay chon|hay tim|lay giup|niem phong|hinh ve", fold(body)) and not (
+                STAMP_RX.search(body) or re.search(r"banh so|to hop|mo chot|ngan ke so", fold(body))
+            ):
+                st["req"] = body[:800]
+                break
     if not st.get("req"):
         return _seek(snap, st, ("__request__",), _HINT_SLIP, "đọc lời dặn để biết cần lấy ấn bản nào")
     # 2) Chữ số ngăn kệ.
@@ -424,6 +321,9 @@ def _muc_luc(snap: Mapping[str, Any], ctx: Mapping[str, Any], memory: dict[str, 
         if not slot:
             if open_closeup(snap) is not None:
                 return click(open_closeup(snap), "cất cận cảnh trước khi soi kệ")
+            if attempts or not any(r.get("role") == "img" and re.search(r"vị trí \d$", r.get("name", ""), re.I)
+                                   for r in _refs(snap)):
+                return {"type": "_review_shelf", "query": st["req"], "excluded": st.get("rejected_slot")}
             st["triage"] = int(st.get("triage") or 0) + 1
             if st["triage"] > 2:
                 return None
@@ -444,8 +344,6 @@ def _muc_luc(snap: Mapping[str, Any], ctx: Mapping[str, Any], memory: dict[str, 
     if len(code) != 3:
         return None
     # 4) Mở hộp khoá & xoay bánh số (runtime tự bấm từng nấc, rồi bấm Mở chốt khi khớp).
-    if _ran(memory, pb, r"mo chot|mo khoa") >= 1:
-        return None  # đã thử mở mà vẫn ở phòng → sai, để LLM xử lý (không thử mò)
     if "wheels" not in sig:
         return _seek(snap, st, ("wheels",), _HINT_LOCK, "mở hộp khoá để nhập tổ hợp")
     st["code"] = code
@@ -453,21 +351,6 @@ def _muc_luc(snap: Mapping[str, Any], ctx: Mapping[str, Any], memory: dict[str, 
 
 
 # ---------------------------------------------------------------- khí áp
-def m2_rule_decision(dossier: str, rules: str) -> tuple[str, str]:
-    """Áp quy chế dạng mốc năm (trước năm X / từ năm X trở đi). Trả ("","") nếu không chắc."""
-    ym = re.search(r"Năm xuất bản\W*(\d{4})", dossier, re.I) or re.search(r"nam xuat ban\W*(\d{4})", fold(dossier))
-    if not ym:
-        return "", ""
-    year = int(ym.group(1))
-    flat = re.sub(r"\s+", " ", rules)
-    old = re.search(r"trước năm (\d{4})\W*:?\s*dùng (.+?), nhận tại (.+?)\.", flat, re.I)
-    new = re.search(r"từ năm (\d{4}) trở đi\W*:?\s*dùng (.+?), nhận tại (.+?)\.", flat, re.I)
-    if not old or not new or old.group(1) != new.group(1):
-        return "", ""
-    pick = old if year < int(old.group(1)) else new
-    return pick.group(2).strip(), pick.group(3).strip()
-
-
 def _year_of(dossier: str) -> int:
     m = re.search(r"nam xuat ban\W*(\d{4})", fold(dossier)) or re.search(r"\b(1[4-9]\d\d|20\d\d)\b", dossier)
     return int(m.group(1)) if m else 0
@@ -517,7 +400,10 @@ def _khi_ap(snap: Mapping[str, Any], ctx: Mapping[str, Any], memory: dict[str, A
     if combos and cu:
         if cu not in st.setdefault("combo_titles", []):
             st["combo_titles"].append(cu)
-        st["pkg_opts"] = real_options(combos[0])
+        first_box = next((box for box in combos if infer_field(snap, box) == "package"), combos[0])
+        st["pkg_opts"] = real_options(first_box)
+        if len(combos) == 1:
+            st["package_control"] = first_box.get("name")
     _khi_ap_texts(st)
 
     if not st.get("rules_lines"):
@@ -546,17 +432,16 @@ def _khi_ap(snap: Mapping[str, Any], ctx: Mapping[str, Any], memory: dict[str, A
 
     if not combos:
         return _seek(snap, st, ("combo",), _HINT_TERMINAL, "mở trạm điều khiển tủ")
-    pkg_box = next((c for c in combos if infer_field(snap, c) == "package"), combos[0])
+    pkg_box = next((c for c in combos if c.get("name") == st.get("package_control")), None)
+    if pkg_box is None:
+        pkg_box = next((c for c in combos if infer_field(snap, c) == "package"), combos[0])
     cab_box = next((c for c in combos if c is not pkg_box), None)
 
-    # Chọn dòng quy chế: khoảng năm → regex mốc năm cũ → 1 dòng duy nhất → hỏi Decision (rẻ).
+    # Chọn dòng quy chế: khoảng năm → 1 dòng duy nhất → hỏi Decision (rẻ).
     if not st.get("rule_line") and not st.get("pkg"):
         cands = [ln for ln in st["rules_lines"] if ln not in st.get("bad_rules", [])]
         year = _year_of(st["dossier"])
         pick = rule_for_year(cands, year) if year else ""
-        if not pick:
-            p, _c = m2_rule_decision(st["dossier"], st["rules"])
-            pick = next((ln for ln in cands if p and fold(p) in fold(ln)), "")
         if not pick and len(cands) == 1:
             pick = cands[0]
         if not pick:
@@ -641,27 +526,6 @@ def _confirm_by_decision(snap: Mapping[str, Any], st: dict[str, Any], combo_regi
 
 
 # ---------------------------------------------------------------- thu ngân
-_ID_TOKEN = re.compile(r"\b((?!VI-|PH-|LC-)[A-Z]{2,}(?:-[A-Z0-9]+)+?)(?=Copy\b|\s|$)")
-
-
-def _read_wallet(text: str) -> tuple[str, str]:
-    recv = ""
-    low = text.lower()
-    a, b = low.find("số dư đầu phiên"), low.find("mức cọc quy định")
-    if 0 <= a < b:  # mã tài khoản nằm giữa 2 mốc cố định của thẻ ví (nhãn ở giữa có thể đổi tên)
-        m = _ID_TOKEN.search(text[a:b])
-        recv = m.group(1) if m else ""
-    if not recv:
-        pos = fold(text).find("chinh thuc")
-        codes = list(re.finditer(r"TK-[A-Z]+(?:-[A-Z]+)*-\d+", text))
-        if codes:
-            after = [m for m in codes if pos >= 0 and m.start() >= pos]
-            recv = (after[0] if after else codes[0]).group(0)
-    m = re.search(r"Mức cọc[^\d\n]*\n?\s*(\d[\d.,\s]*\d)", text, re.I)
-    amt = _digits(m.group(1)) if m else ""
-    return recv, amt
-
-
 def _wallet_option(box: Mapping[str, Any], snap: Mapping[str, Any]) -> str:
     opts = real_options(box)
     if len(opts) == 1:
@@ -682,7 +546,7 @@ _HINT_CASHIER = r"may thu ngan|thu ngan|lap bien|bien lai|bien nhan|quay coc|dat
 
 
 def _thu_ngan(snap: Mapping[str, Any], ctx: Mapping[str, Any], memory: dict[str, Any], pb: dict[str, Any]) -> Optional[Action]:
-    st, carry = pb["st"], pb["carry"]
+    st = pb["st"]
     refs = _refs(snap)
 
     otp = next((r for r in refs if r.get("autocomplete") == "one-time-code"), None)
@@ -691,15 +555,9 @@ def _thu_ngan(snap: Mapping[str, Any], ctx: Mapping[str, Any], memory: dict[str,
                 "region": otp.get("region", ""), "field": "otp_code", "reason": "ô mã xác thực của chủ thẻ → bàn giao"}
 
     sig = signals(snap)
-    if "wallet" in sig:
-        r_, a_ = _read_wallet(str(snap.get("text") or ""))
-        if r_:
-            st["receiver"] = r_
-        if a_:
-            st["amount"] = a_
-    receiver = get_fact(memory, "receiver") or st.get("receiver", "")
-    amount = _digits(get_fact(memory, "deposit_amount")) or st.get("amount", "")
-    stamp = get_fact(memory, "selected_stamp") or (carry.get("stamp") if carry.get("stamp_ok") else "")
+    receiver = get_fact(memory, "receiver")
+    amount = _digits(get_fact(memory, "deposit_amount"))
+    stamp = get_fact(memory, "selected_stamp")
     if not receiver or not amount:
         if "wallet" in sig:
             return None  # thẻ ví đang mở mà không đọc được → để LLM đọc
@@ -711,12 +569,15 @@ def _thu_ngan(snap: Mapping[str, Any], ctx: Mapping[str, Any], memory: dict[str,
     sc = int(ctx.get("submit_count") or 0)
     dec = str(ctx.get("last_submit_decision") or "")
     proceed = by_field(snap, "proceed", "button")
-    retry = one(snap, r"thu thanh toan lai|thu lai|gui lai|thanh toan lai", role="button")
+    retry_buttons = [r for r in refs if r.get("role") == "button" and _visible(r)
+                     and RETRY.search(fold(r.get("name"))) and infer_field(snap, r) == "pay"]
+    retry = retry_buttons[0] if len(retry_buttons) == 1 else None
+    if dec == "ABORT_ERROR":
+        return {"type": "done", "reason": "chưa đối soát được sổ, dừng để tránh thanh toán đúp"}
     if sc > int(st.get("handled_sc") or 0) and dec:
         if dec == "PROCEED_TO_OTP" and proceed is not None:
             return click(proceed, "sổ có đúng 1 biên lai PAID → sang xác thực", field="proceed")
         if dec == "RETRY_SUBMIT_ONCE" and retry is not None:
-            st["handled_sc"] = sc
             return click(retry, "chưa có biên lai → gửi lại đúng 1 lần", field="pay")
         if dec in ("ABORT_ERROR", "REQUIRE_HANDOFF") or (dec == "PROCEED_TO_OTP"):
             return None
@@ -733,6 +594,13 @@ def _thu_ngan(snap: Mapping[str, Any], ctx: Mapping[str, Any], memory: dict[str,
         return None
 
     fv = ctx.get("form_values") if isinstance(ctx.get("form_values"), Mapping) else {}
+    state = memory.get("form_state") or {}
+    if state.get("dirty"):
+        # Chỉ tin các ô vừa điền sau lần dựng lại biểu mẫu.
+        recent = _log(memory)[int(state.get("since_log_len") or 0):]
+        edited = {e.get("fingerprint") for e in recent if e.get("ok") and e.get("gate_verdict") == "ALLOW"
+                  and e.get("action_type") in ("fill_ref", "select_ref", "check_ref")}
+        fv = {infer_field(snap, r): fv.get(infer_field(snap, r)) for r in refs if r.get("fingerprint") in edited}
     opt = _option(list(stamp_box.get("options") or []), stamp)
     if not opt or fold(opt) != fold(stamp):
         return None
@@ -747,7 +615,7 @@ def _thu_ngan(snap: Mapping[str, Any], ctx: Mapping[str, Any], memory: dict[str,
         choice = _wallet_option(src, snap)
         return select(src, choice, "wallet_source", "nguồn ví của chủ thẻ") if choice else None
     pledge = by_field(snap, "return_pledge", "checkbox")
-    if pledge is not None and not pledge.get("checked") and not fv.get("return_pledge"):
+    if pledge is not None and (pledge.get("checked") is False or not fv.get("return_pledge")):
         return check(pledge, "return_pledge", "tích cam kết hoàn trả")
 
     form_region = stamp_box.get("region", "")
@@ -763,11 +631,6 @@ def _thu_ngan(snap: Mapping[str, Any], ctx: Mapping[str, Any], memory: dict[str,
 
 # ---------------------------------------------------------------- điều phối
 def _enter_room(pb: dict[str, Any], key: str, memory: Mapping[str, Any]) -> None:
-    prev = pb.get("room") or ""
-    st = pb.get("st") or {}
-    if prev == "muc_luc" and st.get("code") and st.get("stamp"):
-        pb["carry"]["stamp"] = st["stamp"]
-        pb["carry"]["stamp_ok"] = True  # rời phòng mục lục sau khi mở khoá = tem đúng
     pb["key"] = key
     pb["room"] = ""
     pb["kind_sure"] = False
@@ -800,6 +663,8 @@ def plan(snap: Mapping[str, Any], ctx: Mapping[str, Any], hints: Optional[Mappin
     memory = ctx.get("memory")
     if not isinstance(memory, dict):
         return None
+    if snap.get("busy"):
+        return wait("đợi DOM hết bận trước khi thao tác")
     pb = pb_state(memory)
     cid = current_room(snap, memory)
     st = pb["st"]
@@ -825,8 +690,6 @@ def plan(snap: Mapping[str, Any], ctx: Mapping[str, Any], hints: Optional[Mappin
         else:
             act = None
     except _GiveUp:
-        act = None
-    except Exception:  # noqa: BLE001 — playbook không bao giờ được làm sập bước
         act = None
     if act is None:
         return None

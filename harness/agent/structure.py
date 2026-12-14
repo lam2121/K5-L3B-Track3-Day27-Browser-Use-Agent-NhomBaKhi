@@ -24,7 +24,7 @@ RULE_RX = re.compile(
 )
 # Cửa sang phòng kế luôn dựng cuối vùng «Căn phòng» và thường mang chữ khoá.
 DOOR_RX = re.compile(r"\(dang khoa|khoa tu\)|khoa chot|^cua go|^cua kinh|^cong chinh|^cong ra")
-CANCEL_RX = re.compile(r"\bhuy\b|doi .*khac|tra .*ve kho|cancel|bo qua|quay lai")
+CANCEL_RX = re.compile(r"\bhuy\b|doi .*khac|tra .*ve kho|cancel|bo qua|quay lai|tu bo|dung phien|khong tiep tuc")
 DIALOG_CLOSE_RX = re.compile(r"^dong thong bao$|^dong$|^× ?dong|^ok$|da hieu|^tat thong bao")
 
 
@@ -42,13 +42,13 @@ def refs_of(snap: Optional[Mapping[str, Any]]) -> list[dict[str, Any]]:
 
 def visible(r: Mapping[str, Any]) -> bool:
     try:
-        return float(r.get("opacity", 1.0)) >= 0.5
+        return not r.get("disabled") and float(r.get("opacity", 1.0)) >= 0.05
     except (TypeError, ValueError):
         return True
 
 
 def is_otp(r: Mapping[str, Any]) -> bool:
-    return r.get("autocomplete") == "one-time-code"
+    return "one-time-code" in str(r.get("autocomplete") or "").lower().split()
 
 
 def has_stamp_options(r: Mapping[str, Any]) -> bool:
@@ -79,8 +79,6 @@ def room_buttons(snap: Optional[Mapping[str, Any]]) -> list[dict[str, Any]]:
 def room_props(snap: Optional[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """Đồ vật nền của phòng: nút vùng «Căn phòng», bỏ cửa sang phòng kế (dựng cuối cùng / mang chữ khoá)."""
     btns = room_buttons(snap)
-    if len(btns) >= 2:
-        btns = btns[:-1]
     return [r for r in btns if not DOOR_RX.search(fold(r.get("name")))]
 
 
@@ -103,7 +101,8 @@ def closeup_lines(snap: Optional[Mapping[str, Any]]) -> list[str]:
 
 
 def rule_lines(text: Any) -> list[str]:
-    return [ln.strip() for ln in str(text or "").splitlines() if RULE_RX.search(ln)]
+    return [ln.strip() for ln in str(text or "").splitlines() if RULE_RX.search(ln)
+            and not re.search(r"^(?:khong|cam|tuyet doi khong|nghiem cam|luu y)\b", fold(ln).strip())]
 
 
 # ---------------------------------------------------------------- nhóm đánh số (giá trưng bày)
@@ -225,21 +224,23 @@ def rule_for_year(lines: list[str], year: int) -> str:
     """Dòng quy chế duy nhất có khoảng năm chứa `year` ("" nếu quy chế không phân loại theo năm / không duy nhất)."""
     picks: list[str] = []
     for line in lines:
-        f = fold(line)
-        lo, hi, bound = -10**6, 10**6, False
-        m_from = re.search(r"(?:tu|ke tu) nam (\d{4})", f)
-        m_after = re.search(r"sau nam (\d{4})", f)
-        m_before = re.search(r"truoc nam (\d{4})", f)
-        m_until = re.search(r"(?:den|toi) (?:het )?nam (\d{4})", f)
-        if m_from:
-            lo, bound = int(m_from.group(1)), True
-        if m_after:
-            lo, bound = int(m_after.group(1)) + 1, True
-        if m_before:
-            hi, bound = int(m_before.group(1)), True
-        elif m_until:
-            hi, bound = int(m_until.group(1)) + 1, True
-        if bound and lo <= year < hi:
+        # Chỉ tự kết luận khi toàn bộ bảng phân nhóm theo năm, không có ngoại lệ kèm theo.
+        condition = re.split(r":|→|=>|,?\s+(?:dung|su dung|boc|dong goi)\s+", fold(line), 1)[0]
+        if re.search(r"\b(?:va|hoac|tru|neu co|giay|chat lieu|do am|tinh trang|dong thoi)\b", condition):
+            return ""
+        f = re.sub(r"\s+", " ", condition).strip()
+        start = re.search(r"(?:\btu|\bsau|>=|≥|>)\s*(?:nam )?(\d{4})\b", f)
+        end = re.search(r"(?:\bden|\btoi|\btruoc|<=|≤|<)\s*(?:het )?(?:nam )?(\d{4})\b", f)
+        interval = re.search(r"\b(\d{4})\s*[-–—]\s*(\d{4})\b", f)
+        if interval:
+            ok = int(interval[1]) <= year <= int(interval[2])
+        elif start or end:
+            lo = int(start[1]) + int(start[0].startswith(("sau", ">")) and not start[0].startswith(">=")) if start else 0
+            hi = int(end[1]) - int(end[0].startswith(("truoc", "<")) and not end[0].startswith("<=")) if end else 9999
+            ok = lo <= year <= hi
+        else:
+            return ""
+        if ok:
             picks.append(line)
     return picks[0] if len(picks) == 1 else ""
 
@@ -248,10 +249,10 @@ def option_in(box: Mapping[str, Any], text: str) -> str:
     """Lựa chọn có tên nằm trọn trong `text` (dài nhất); không có thì khớp theo tỉ lệ từ (≥0,6, cách biệt ≥0,25)."""
     opts = real_options(box)
     t = fold(text)
-    hits = [o for o in opts if fold(o).strip() and fold(o).strip() in t]
+    hits = [o for o in opts if fold(o).strip() and re.search(r"(?<!\w)" + re.escape(fold(o).strip()) + r"(?!\w)", t)]
     if hits:
-        hits.sort(key=lambda o: len(fold(o)), reverse=True)
-        return hits[0] if len(hits) == 1 or len(fold(hits[0])) > len(fold(hits[1])) else ""
+        longest = max(hits, key=len)
+        return longest if all(fold(o) in fold(longest) for o in hits) else ""
     words = set(re.findall(r"\w+", t))
     scored = sorted(((sum(w in words for w in re.findall(r"\w+", fold(o))) / max(1, len(re.findall(r"\w+", fold(o)))), o)
                      for o in opts), reverse=True)
