@@ -45,11 +45,19 @@ def get_fact(memory: Mapping[str, Any], key: str) -> str:
     """Giá trị verified_active của `key` trong verified_facts ("" nếu thiếu / cần xác minh lại)."""
     if _shared_get_fact is not None:
         try:
-            return str(_shared_get_fact(memory, key) or "")
+            val = str(_shared_get_fact(memory, key) or "")
+            if val:
+                return val
         except Exception:  # noqa: BLE001
             pass
+    # Dự phòng: harness nạp lại dữ kiện khi chạy lẻ một màn với `status="verified"` (không phải
+    # "verified_active") và cả khoá phẳng `memory[key]` — facts.get_fact chặt chẽ sẽ trả rỗng.
     facts = memory.get("verified_facts") if isinstance(memory, Mapping) else None
     entry = facts.get(key) if isinstance(facts, Mapping) else None
+    if entry is None and isinstance(facts, list):
+        entry = next((e for e in reversed(facts) if isinstance(e, Mapping) and e.get("key") == key), None)
+    if entry is None and isinstance(memory, Mapping) and isinstance(memory.get(key), (str, int)):
+        return str(memory.get(key) or "")
     if isinstance(entry, Mapping):
         status = str(entry.get("status") or "verified_active")
         if status in ("needs_reverify", "unverified", "stale", "invalidated", "tried"):
@@ -277,9 +285,14 @@ def _observe(snap: Mapping[str, Any], st: dict[str, Any]) -> None:
             st.setdefault("notes", {})[cu] = lines[:40]
 
 
-def _seek(snap: Mapping[str, Any], st: dict[str, Any], sigs: tuple[str, ...], hint: str, why: str) -> Optional[Action]:
+_NO_POKE_RX = re.compile(r"^cat lai|^copy|mo chot|mo khoa|banh so|xac nhan|thanh toan|huy|dong y|gui|otp")
+
+
+def _seek(snap: Mapping[str, Any], st: dict[str, Any], sigs: tuple[str, ...], hint: str, why: str,
+          poke: bool = False) -> Optional[Action]:
     """Đưa tín hiệu `sigs` ra màn hình. None nếu đã thấy; nếu không: cất cận cảnh đang mở, mở đồ vật đã biết
-    chứa tín hiệu, đồ vật duy nhất có tên gợi ý `hint`, hoặc đồ vật kế tiếp chưa mở. Hết đồ vật → _GiveUp."""
+    chứa tín hiệu, đồ vật duy nhất có tên gợi ý `hint`, hoặc đồ vật kế tiếp chưa mở. Hết đồ vật → _GiveUp.
+    `poke=True`: cận cảnh có đúng 1 nút thao tác vô hại (vd. công tắc bên trong) → bấm thử 1 lần trước khi cất."""
     if sigs and signals(snap) & set(sigs):
         return None
     cur = open_closeup(snap)
@@ -287,7 +300,16 @@ def _seek(snap: Mapping[str, Any], st: dict[str, Any], sigs: tuple[str, ...], hi
         if st.get("fresh") and not closeup_lines(snap) and int(st.get("fresh_waits") or 0) < 2:
             st["fresh_waits"] = int(st.get("fresh_waits") or 0) + 1
             return wait("cận cảnh vừa mở — chờ nội dung hiện đủ")
-        return click(cur, f"cất cận cảnh «{closeup_title(snap)}» trước khi {why}")
+        title = closeup_title(snap)
+        if poke:
+            inner = [r for r in _refs(snap) if r.get("role") == "button" and _visible(r) and r.get("region") == title
+                     and not _NO_POKE_RX.search(fold(r.get("name")))]
+            poked = st.setdefault("poked", [])
+            if len(inner) == 1 and inner[0].get("name") not in poked:
+                poked.append(inner[0].get("name"))
+                st["opening"] = title  # tín hiệu hiện ra sau cú bấm → gắn với đồ vật đang mở
+                return click(inner[0], f"thử thao tác duy nhất trong «{title}» để {why}")
+        return click(cur, f"cất cận cảnh «{title}» trước khi {why}")
     props = room_props(snap)
     visited = st.setdefault("visited", [])
     known = {st.get("where", {}).get(s) for s in sigs} - {None}
@@ -368,6 +390,9 @@ def _muc_luc(snap: Mapping[str, Any], ctx: Mapping[str, Any], memory: dict[str, 
         prose = [ln for ln in lines if not ln.startswith("—") and len(ln) >= 25]
         if prose:
             st["req"] = max(prose, key=len)[:600]
+        elif len(lines) >= 2 and not any(r.get("role") in ("button", "combobox", "textbox") and r.get("region") == cu
+                                         and not str(r.get("name", "")).startswith(CLOSE_PREFIX) for r in _refs(snap)):
+            st["req"] = " ".join(ln for ln in lines if not ln.startswith("—"))[:600]  # lời dặn dạng gạch đầu dòng ngắn
     m = re.search(r"Ngăn kệ số\s*:?\s*(\d)", text)
     if m and not st.get("digit"):
         st["digit"] = m.group(1)
@@ -391,11 +416,11 @@ def _muc_luc(snap: Mapping[str, Any], ctx: Mapping[str, Any], memory: dict[str, 
                 return click(pull, "kéo ngăn thẻ ra để đọc chữ số ngăn kệ")
             st["pull_waits"] = int(st.get("pull_waits") or 0) + 1
             return wait("chờ thẻ mục lục hiện chữ số") if st["pull_waits"] <= 2 else None
-        return _seek(snap, st, ("digit", "pull"), _HINT_DRAWER, "mở ngăn thẻ để đọc chữ số đầu của tổ hợp khoá")
+        return _seek(snap, st, ("digit", "pull"), _HINT_DRAWER, "mở ngăn thẻ để đọc chữ số đầu của tổ hợp khoá", poke=True)
     # 3) Tem của đúng ấn bản (giá ảnh → Multimodal Decision → rút ấn bản).
     if not st.get("stamp"):
         if "shelf" not in sig:
-            return _seek(snap, st, ("shelf",), _HINT_LAMP, "bật đèn để thấy giá trưng bày")
+            return _seek(snap, st, ("shelf",), _HINT_LAMP, "bật đèn để thấy giá trưng bày", poke=True)
         if not slot:
             if open_closeup(snap) is not None:
                 return click(open_closeup(snap), "cất cận cảnh trước khi soi kệ")
@@ -454,6 +479,34 @@ _HINT_TERMINAL = r"tram dieu khien|dieu khien|dieu phoi|tu kinh|terminal|bang di
 _REJECT_RX = re.compile(r"tu choi|chua khop|khong khop|sai quy che|khong dung quy che|khong hop le")
 
 
+_NEG_RULE_RX = re.compile(r"^(?:khong|cam|tuyet doi khong|nghiem cam|luu y)\b")
+
+
+def _khi_ap_texts(st: dict[str, Any]) -> None:
+    """Tách bảng quy chế & hồ sơ từ chữ các cận cảnh đã đọc (không cần tên đồ vật / dạng câu cố định)."""
+    combo_titles = set(st.get("combo_titles") or [])
+    notes = {t: ls for t, ls in (st.get("notes") or {}).items() if t not in combo_titles and ls}
+    best: Optional[tuple[str, list[str]]] = None
+    for t, ls in notes.items():  # 1) câu dạng «… dùng X, nhận tại Y»
+        rl = rule_lines("\n".join(ls))
+        if len(rl) >= 2 and (best is None or len(rl) > len(best[1])):
+            best = (t, rl)
+    opts = [fold(o).strip() for o in (st.get("pkg_opts") or []) if fold(o).strip()]
+    if best is None and opts:  # 2) dòng nhắc tới nhãn bao gói có trong ô chọn (trừ dòng cấm / lưu ý)
+        for t, ls in notes.items():
+            rl = [ln for ln in ls if any(o in fold(ln) for o in opts) and not _NEG_RULE_RX.search(fold(ln).strip())]
+            if len(rl) >= 2 and (best is None or len(rl) > len(best[1])):
+                best = (t, rl)
+    if best is not None:
+        st["rules_title"], st["rules_lines"] = best
+        st["rules"] = "\n".join(notes[best[0]])[:2500]
+    others = [(t, ls) for t, ls in notes.items() if t != st.get("rules_title") and len(ls) >= 2]
+    dated = [(t, ls) for t, ls in others if re.search(r"nam xuat ban", fold("\n".join(ls))) or _year_of("\n".join(ls))]
+    pick = dated or (others if st.get("rules_lines") else [])
+    if pick:
+        st["dossier"] = "\n".join(max(pick, key=lambda x: len(x[1]))[1])[:1500]
+
+
 def _khi_ap(snap: Mapping[str, Any], ctx: Mapping[str, Any], memory: dict[str, Any], pb: dict[str, Any]) -> Optional[Action]:
     st = pb["st"]
     cu = closeup_title(snap)
@@ -461,15 +514,21 @@ def _khi_ap(snap: Mapping[str, Any], ctx: Mapping[str, Any], memory: dict[str, A
     refs = _refs(snap)
     combos = [r for r in refs if r.get("role") == "combobox" and _visible(r) and cu and r.get("region") != ROOM
               and not has_stamp_options(r)]
-    if cu and lines:
-        rl = rule_lines("\n".join(lines))
-        if len(rl) >= 2:
-            st["rules_lines"], st["rules"] = rl, "\n".join(lines)[:2500]
-        elif not combos and (re.search(r"nam xuat ban", fold("\n".join(lines))) or _year_of("\n".join(lines))):
-            st["dossier"] = "\n".join(lines)[:1500]
+    if combos and cu:
+        if cu not in st.setdefault("combo_titles", []):
+            st["combo_titles"].append(cu)
+        st["pkg_opts"] = real_options(combos[0])
+    _khi_ap_texts(st)
 
     if not st.get("rules_lines"):
-        return _seek(snap, st, ("rules",), _HINT_RULES, "đọc bảng quy chế bảo quản")
+        try:
+            act = _seek(snap, st, ("rules",), _HINT_RULES, "đọc bảng quy chế bảo quản")
+        except _GiveUp:
+            if st.get("pkg_opts"):
+                raise
+            # Quy chế diễn đạt lạ: xem nhãn lựa chọn ở trạm điều khiển rồi nhận dòng quy chế theo nhãn đó.
+            act = _seek(snap, st, ("combo",), _HINT_TERMINAL, "xem các lựa chọn bao gói để nhận ra dòng quy chế")
+        return act
     if not st.get("dossier"):
         return _seek(snap, st, ("__dossier__",), _HINT_DOSSIER, "đọc hồ sơ vật phẩm")
 
@@ -541,11 +600,44 @@ def _khi_ap(snap: Mapping[str, Any], ctx: Mapping[str, Any], memory: dict[str, A
         cands_btn = [r for r in cands_btn if re.search(r"kich hoat|mo khoa|mo tu|nha chot|nhan sach|xac nhan mo|gui",
                                                        fold(r.get("region")) + " " + fold(r.get("name")))]
     if len(cands_btn) != 1:
-        return None
+        cands_btn = _confirm_by_decision(snap, st, combo_regions, cu)
+        if not cands_btn:
+            return st.pop("_ask", None)
     st["conf_name"] = cands_btn[0].get("name", "")
     st["conf_clicks"] = _ran(memory, pb, "^" + re.escape(fold(st["conf_name"])) + "$", "click_ref") + 1
     st["conf_waits"] = 0
     return click(cands_btn[0], "kích hoạt mở khoá tủ (khung đúng legend, không phải khung huỷ)")
+
+
+def _confirm_by_decision(snap: Mapping[str, Any], st: dict[str, Any], combo_regions: set, cu: str) -> list[dict[str, Any]]:
+    """Legend lạ: hỏi `call_decision` khung nào là khung KÍCH HOẠT (không phải huỷ). Trả [nút] khi đã có đáp án."""
+    btns = [r for r in _refs(snap) if r.get("role") == "button" and _visible(r)
+            and r.get("region") not in ("", ROOM, cu) and r.get("region") not in combo_regions
+            and not str(r.get("name", "")).startswith(CLOSE_PREFIX)]
+    regions = list(dict.fromkeys(str(r.get("region")) for r in btns))
+    chosen = st.get("pick_confirm")
+    if chosen in regions:
+        hit = [r for r in btns if r.get("region") == chosen]
+        return hit[:1] if len(hit) == 1 else []
+    if len(regions) < 2 or st.get("asked_confirm"):
+        return []
+    st["asked_confirm"] = True
+    lines = [ln.strip() for ln in str(snap.get("text") or "").splitlines()]
+    choices, mapping = {}, {}
+    for i, reg in enumerate(regions):
+        desc = ""
+        if reg in lines:
+            j = lines.index(reg)
+            desc = next((ln for ln in lines[j + 1:j + 4] if ln and ln not in regions), "")
+        key = f"K{i + 1}"
+        choices[key], mapping[key] = (reg + (" — " + desc if desc else ""))[:300], reg
+    st["pick_map"] = mapping
+    st["_ask"] = {"type": "_ask_pick", "key": "confirm", "choices": choices,
+                  "prompt": ("Bạn vừa chọn phương thức bao gói và ngăn tủ theo quy chế. Trên trạm có các khung nút sau:\n"
+                             + "\n".join(f"{k}: {v}" for k, v in choices.items())),
+                  "instructions": ("Chọn khung dùng để GỬI/KÍCH HOẠT mở khoá theo lựa chọn vừa chọn. "
+                                   "Tuyệt đối không chọn khung huỷ phiên, đổi vật phẩm hay trả vật phẩm về kho.")}
+    return []
 
 
 # ---------------------------------------------------------------- thu ngân
@@ -767,3 +859,10 @@ def store_khi_ap_answer(memory: dict[str, Any], package: str, cabinet: str, sour
 
 def store_rule_choice(memory: dict[str, Any], line: str) -> None:
     pb_state(memory)["st"]["rule_line"] = line
+
+
+def store_pick(memory: dict[str, Any], key: str, choice: str) -> None:
+    st = pb_state(memory)["st"]
+    value = (st.get("pick_map") or {}).get(choice, "")
+    if value:
+        st["pick_" + key] = value

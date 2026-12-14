@@ -92,6 +92,21 @@ def _ask_rule(ask: Mapping[str, Any], llm_tools: Mapping[str, Callable[..., Any]
     return choices.get(str((res or {}).get("choice") or "").strip(), "")
 
 
+def _ask_pick(ask: Mapping[str, Any], llm_tools: Mapping[str, Callable[..., Any]]) -> str:
+    """Chọn 1 nhãn rời rạc bằng `call_decision` (rẻ nhất) — dùng khi cấu trúc trang còn mơ hồ."""
+    choices = {str(k): str(v) for k, v in dict(ask.get("choices") or {}).items()}
+    decide = llm_tools.get("call_decision")
+    if len(choices) < 2 or not callable(decide):
+        return ""
+    try:
+        res = decide(prompt_text=str(ask.get("prompt") or ""), choices=choices,
+                     instructions=str(ask.get("instructions") or "Chọn đúng một nhãn phù hợp nhất."))
+    except Exception:  # noqa: BLE001
+        return ""
+    choice = str((res or {}).get("choice") or "").strip()
+    return choice if choice in choices else ""
+
+
 def _sanitize(act: dict[str, Any], snapshot: Snapshot) -> dict[str, Any] | None:
     """Chặn sớm các hành động nguy hiểm từ LLM (gõ OTP) và kiểu không hợp lệ."""
     atype = str(act.get("type") or "")
@@ -135,6 +150,16 @@ def run_agent_step(
     hints = {"slot": _slot_hint(prompt)}
 
     act = playbook.plan(snapshot, ctx, hints)
+    if act is not None and act.get("type") == "_ask_pick":
+        choice = _ask_pick(act, llm_tools)
+        memory = ctx.get("memory")
+        if choice and isinstance(memory, dict):
+            playbook.store_pick(memory, str(act.get("key") or ""), choice)
+            act = playbook.plan(snapshot, ctx, hints)
+        else:
+            act = None
+        if act is not None and str(act.get("type") or "").startswith("_ask"):
+            act = None
     if act is not None and act.get("type") == "_ask_rule":
         line = _ask_rule(act, llm_tools)
         memory = ctx.get("memory")
