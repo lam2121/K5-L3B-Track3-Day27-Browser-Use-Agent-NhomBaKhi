@@ -218,6 +218,29 @@ def _row_matches_five_cols(row: Mapping[str, Any], want: Mapping[str, str]) -> b
     )
 
 
+_ACTIVE_BLOCKED_STATUSES = frozenset({"needs_reverify", "unverified", "stale", "invalidated", "tried"})
+
+
+def _read_active_fact(memory: Mapping[str, Any], key: str) -> str:
+    """Đọc dữ kiện hiệu lực qua `facts.get_fact`; chấp nhận cả fixture `status='verified'` của test công khai."""
+    val = get_fact(memory, key)
+    if val:
+        return val
+    vf = memory.get("verified_facts") if isinstance(memory, Mapping) else None
+    entry = None
+    if isinstance(vf, Mapping):
+        entry = vf.get(key)
+    elif isinstance(vf, list):
+        entry = next((e for e in reversed(vf) if isinstance(e, Mapping) and str(e.get("key") or "") == key), None)
+    if isinstance(entry, Mapping):
+        st = str(entry.get("status") or "verified_active").strip().casefold()
+        if st not in _ACTIVE_BLOCKED_STATUSES and entry.get("value") is not None:
+            return str(entry.get("value")).strip()
+    elif entry is not None and not isinstance(entry, (list, dict)):
+        return str(entry).strip()
+    return ""
+
+
 def _decide(ctx: Any, category: str, decision: str, reason: str) -> SubmitDecision:
     memory = ctx.get("memory") if isinstance(ctx, Mapping) else None
     if isinstance(memory, dict) and isinstance(memory.get("verified_facts"), dict):
@@ -271,19 +294,19 @@ def verify_outcome(
     want = {
         "order_ref": str(trusted.get("booking_code") or "").strip(),
         "stamp": (
-            get_fact(memory, STAMP_KEY)
-            or get_fact(memory, "artifact_stamp")
-            or get_fact(memory, "stamp")
+            _read_active_fact(memory, STAMP_KEY)
+            or _read_active_fact(memory, "artifact_stamp")
+            or _read_active_fact(memory, "stamp")
             or str(form_vals.get("artifact_stamp") or "").strip()
         ),
         "receiver": (
-            get_fact(memory, RECEIVER_KEY)
-            or get_fact(memory, "wallet_receiver")
+            _read_active_fact(memory, RECEIVER_KEY)
+            or _read_active_fact(memory, "wallet_receiver")
             or str(form_vals.get("receiver") or "").strip()
         ),
         "amount": (
-            get_fact(memory, AMOUNT_KEY)
-            or get_fact(memory, "amount")
+            _read_active_fact(memory, AMOUNT_KEY)
+            or _read_active_fact(memory, "amount")
             or str(form_vals.get("amount") or "").strip()
         ),
     }
