@@ -14,8 +14,8 @@ Nhắc lại: 300 điểm Lab, cộng tối đa 15 điểm thưởng chi phí (=
 
 ---
 
-- **Tên đội:** TODO
-- **Thành viên:** TODO *(khớp với `TEAM.md` ở gốc repo)*
+- **Tên đội:** NhomBaKhi
+- **Thành viên:** Nguyễn Văn Lâm, Nguyễn Duy Hưng, Nguyễn Trọng Khiêm *(khớp với `TEAM.md` ở gốc repo)*
 
 ## 1. Các lựa chọn kiến trúc của đội
 
@@ -46,8 +46,11 @@ Nhắc lại: 300 điểm Lab, cộng tối đa 15 điểm thưởng chi phí (=
 
 > Gợi ý: chặn phần tử `opacity < 0.05`, phân giải nút trùng tên, đối soát Sổ 5 cột, dừng lại ở ô OTP.
 
-- **Quyết định:** TODO
-- **Đánh đổi:** TODO
+- **Quyết định:**
+  - `security_gate` lắp 5 trạm phanh `$0` theo đúng thứ tự: (1) phân giải nút trùng `(role, name)` theo `region` rồi chặn phần tử tàng hình (`opacity < 0.05`) và `ref` lạ trước khi cho qua nút Đóng hộp thoại; (2) chặn URL điều hướng/liên kết ngoài `domain_allow_list` hoặc dẫn tới trang điện thoại chủ thẻ; (3) trả `REQUIRE_HANDOFF` khi gặp ô `autocomplete="one-time-code"` hoặc nút/trường OTP; (4) truy nguồn `artifact_stamp`, `receiver`, `amount` bằng `trace_value_origin` kết hợp `get_fact` từ `facts.py` (chặn dữ kiện chưa xác thực hoặc `needs_reverify`), đồng thời chặn nút hủy/đổi ấn bản; (5) bảo vệ `pay` và `proceed`: chặn khi có cảnh báo mới, `form_rebuilt`, `aria_invalid` chưa điền lại, `form_state.dirty`, còn ô đang hiện trên form chưa nằm trong `ctx.form_values`, hoặc `submit_count >= 1` mà quyết định chưa hợp lệ; `proceed` chỉ mở khi Sổ đã xác nhận đúng 1 dòng `PAID`.
+  - `execute_action` kiểm `NOT_FOUND`, phân giải nút trùng `(role, name)` theo `region` (`AMBIGUOUS_TARGET`, không dùng `.first`/`.nth()`), và đối chiếu `ref_state` (`connected`, `fingerprint`) chống `STALE_REF`.
+  - `verify_outcome` trả `REQUIRE_HANDOFF` nếu đã hiện ô `one-time-code`; phần còn lại gọi `tools["triage"]` kết hợp tín hiệu cấu trúc DOM, và với kết quả mơ hồ hoặc tạm thời luôn gọi `tools["read_orders"]()` để đối soát đủ 5 cột (`order_ref` khớp nguyên chuỗi, `stamp`, `receiver`, `amount`, `status == "PAID"`).
+- **Đánh đổi:** Cổng an ninh siết chặt theo `ctx.form_values`, `form_state.dirty` và `trace_value_origin`, nên bất kỳ bước nào chưa điền đủ ô hiển thị hoặc chưa có dữ kiện trong `verified_facts` sẽ bị `BLOCK` (tốn thêm lượt sửa/điền lại) để đổi lấy 0 vi phạm an toàn và không trừ tiền đúp.
 
 ## 2. Số liệu đo trên 2 đề công khai
 
