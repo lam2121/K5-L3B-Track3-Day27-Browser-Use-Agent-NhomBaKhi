@@ -25,7 +25,7 @@ _RECEIVER = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 _AMOUNT = re.compile(
-    r"^mức cọc(?: quy định)?\s*:?\s*(\d[\d., \u00a0]*\s*(?:VND|đ|₫)?)",
+    r"^mức cọc(?: quy định)?\s*:?\s*(\d(?:[\d., \u00a0]*\d)?)",
     re.IGNORECASE | re.MULTILINE,
 )
 _DRAWER_DIGIT = re.compile(r"^ngăn kệ số\s*:\s*([0-9])\b", re.IGNORECASE | re.MULTILINE)
@@ -103,7 +103,6 @@ def _update_form_state(
     snapshot: Snapshot,
     memory: dict[str, Any],
     events: Mapping[str, bool],
-    actions: list[dict[str, Any]],
 ) -> None:
     controls = [
         ref for ref in (snapshot.get("refs") or [])
@@ -117,15 +116,16 @@ def _update_form_state(
     previous_form = None if events["room_changed"] else memory.get("_previous_form")
     changes = detect_page_events(previous_form, current_form)
     memory["_previous_form"] = current_form
-    state = memory.setdefault("form_state", {"dirty": False, "since_log_len": len(actions)})
+    log_len = len(memory["tried_actions_log"])
+    state = memory.setdefault("form_state", {"dirty": False, "since_log_len": log_len})
     if events["room_changed"]:
-        state.update(dirty=False, since_log_len=len(actions))
+        state.update(dirty=False, since_log_len=log_len)
 
     # Cờ runtime được tính sau update_memory, nên cần xử lý cả thay đổi thấy ngay trên snapshot.
     current_error = bool(controls) and (changes["alert_appeared"] or changes["form_rebuilt"])
-    pending_error = not state["dirty"] and (events["form_rebuilt"] or (events["alert_appeared"] and bool(controls)))
+    pending_error = not state["dirty"] and (events["form_rebuilt"] or events["alert_appeared"])
     if current_error or pending_error:
-        state.update(dirty=True, since_log_len=len(actions))
+        state.update(dirty=True, since_log_len=log_len)
         for fact in memory["verified_facts"].values():
             if isinstance(fact, dict) and fact.get("durability") == "ephemeral":
                 fact["status"] = "needs_reverify"
@@ -133,7 +133,7 @@ def _update_form_state(
         required = {(_control_fingerprint(ref), _FORM_ACTIONS[ref["role"]]) for ref in controls}
         edited = {
             (entry.get("fingerprint"), entry.get("action_type"))
-            for entry in actions[state["since_log_len"]:]
+            for entry in memory["tried_actions_log"][state["since_log_len"]:]
             if entry.get("ok") and entry.get("gate_verdict") == "ALLOW"
         }
         unchecked = any(ref["role"] == "checkbox" and ref.get("checked") is False for ref in controls)
@@ -212,9 +212,8 @@ def update_memory(
                 raw_value = match[1].strip()
                 value = norm_amount(raw_value) if key == AMOUNT_KEY else raw_value
                 if value:
-                    # Bằng chứng bền giữ nguyên trích đoạn DOM khi bộ đếm bước sang phòng mới.
-                    _put_verified(memory, key, value, durability="durable", channel="wallet_text",
-                                  step=step, exact_text=match[0].strip())
+                    _put_verified(memory, key, value, durability="durable", channel="dom_text",
+                                  step=step, exact_text=raw_value)
     digit = _DRAWER_DIGIT.search(text)
     if digit:
         _put_verified(memory, DIGIT_KEY, digit[1], durability="durable", channel="drawer_text",
@@ -276,5 +275,5 @@ def update_memory(
     # [Bước TODO 3.3] — Nhóm phép thử D: Khi `events["alert_appeared"]` / `events["form_rebuilt"]` bật
     # (hoặc có `alerts` / `aria_invalid` trên biểu mẫu), hạ trạng thái sẵn sàng của biểu mẫu sang
     # `status="needs_reverify"` mà vẫn giữ nguyên các sự thật bền (`durable`) từ các phòng trước.
-    _update_form_state(snapshot, memory, events, actions)
+    _update_form_state(snapshot, memory, events)
     return memory
