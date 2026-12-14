@@ -99,7 +99,7 @@ def _resolve_target(snapshot: Snapshot, action: Action) -> RefItem | None:
     """Phân giải nút trùng `(role, name)` theo `region` y như `execute_action` để tránh chặn nhầm."""
     item = _find_ref(snapshot, str(action.get("ref") or ""))
     want_region = str(action.get("region") or "").strip()
-    if item is None or not want_region or str(item.get("region") or "") == want_region:
+    if item is None or _opacity(item) < INVISIBLE_OPACITY or not want_region or str(item.get("region") or "") == want_region:
         return item
     twins = [
         r
@@ -108,6 +108,7 @@ def _resolve_target(snapshot: Snapshot, action: Action) -> RefItem | None:
         and r.get("role") == item.get("role")
         and r.get("name") == item.get("name")
         and str(r.get("region") or "") == want_region
+        and _opacity(r) >= INVISIBLE_OPACITY
     ]
     return twins[0] if len(twins) == 1 else item
 
@@ -326,6 +327,7 @@ def _visible_cashier_controls(snapshot: Snapshot, pay_item: Mapping[str, Any] | 
         r
         for r in refs
         if _is_form_control(r)
+        and _opacity(r) >= INVISIBLE_OPACITY
         and not _is_otp_ref(r)
         and str(r.get("input_type") or "").lower() != "password"
         and not r.get("disabled")

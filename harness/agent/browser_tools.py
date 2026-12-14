@@ -62,6 +62,7 @@ except ImportError:  # Cho phép chạy độc lập trên p2-gate trước khi 
 
 
 _TIMEOUT_MS = 4000
+INVISIBLE_OPACITY = 0.05
 _CATEGORIES = ("AUTH_HANDOFF_REQUIRED", "FIXABLE_FORM_ERROR", "TRANSIENT_NOT_ACCEPTED", "AMBIGUOUS_COMMIT")
 _AMBIG_BTN_RX = re.compile(r"da co bien lai|thu thanh toan lai|chua ghi nhan")
 _FORM_ROLES = frozenset({"textbox", "combobox", "checkbox", "radio"})
@@ -78,6 +79,16 @@ def _fold_vi(text: Any) -> str:
 
 def _find_ref(snapshot: Snapshot, ref: str) -> RefItem | None:
     return next((r for r in (snapshot.get("refs") or []) if isinstance(r, Mapping) and r.get("ref") == ref), None)
+
+
+def _opacity(item: Mapping[str, Any]) -> float:
+    raw = item.get("opacity", 1.0)
+    if raw is None:
+        return 1.0
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return 1.0
 
 
 def _fail(code: str, detail: str) -> ExecuteResult:
@@ -113,13 +124,18 @@ def execute_action(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResu
     item = _find_ref(snapshot, ref)
     if item is None:
         return _fail("NOT_FOUND", f"ref {ref!r} không có trong snapshot hiện tại — cần quan sát lại")
+    if _opacity(item) < INVISIBLE_OPACITY:
+        return _fail("NOT_FOUND", f"ref {ref!r} là phần tử tàng hình (opacity < {INVISIBLE_OPACITY}) — bỏ qua")
 
-    # Trùng (role, name): bắt buộc lọc theo `region` khai báo trên action (tuyệt đối không chọn bừa).
+    # Trùng (role, name): bỏ qua phần tử tàng hình (nút ma opacity < 0.05), rồi lọc theo `region`.
     want_region = str(action.get("region") or "").strip()
     twins = [
         r
         for r in (snapshot.get("refs") or [])
-        if isinstance(r, Mapping) and r.get("role") == item.get("role") and r.get("name") == item.get("name")
+        if isinstance(r, Mapping)
+        and r.get("role") == item.get("role")
+        and r.get("name") == item.get("name")
+        and _opacity(r) >= INVISIBLE_OPACITY
     ]
     if len(twins) > 1:
         if not want_region:
