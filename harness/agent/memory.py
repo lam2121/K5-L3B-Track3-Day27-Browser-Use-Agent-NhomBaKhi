@@ -206,10 +206,17 @@ def update_memory(
     # Lưu ý: nếu test khởi đầu từ giữa chừng có nạp sẵn `memory["selected_stamp"]`, hãy bảo toàn nó.
     wallet_text = norm_text(text)
     if any(label in wallet_text for label in ("khay ví", "thẻ ví thành viên")):
+        has_receiver_copy = any(
+            ref.get("role") == "button" and norm_text(ref.get("name")).startswith("copy tài khoản nhận cọc")
+            for ref in refs
+        )
         for key, pattern in ((RECEIVER_KEY, _RECEIVER), (AMOUNT_KEY, _AMOUNT)):
             match = pattern.search(text)
             if match:
                 raw_value = match[1].strip()
+                if key == RECEIVER_KEY and has_receiver_copy:
+                    # innerText nối mã tài khoản với chữ trên nút Copy đứng ngay sau nó.
+                    raw_value = raw_value.removesuffix("Copy")
                 value = norm_amount(raw_value) if key == AMOUNT_KEY else raw_value
                 if value:
                     _put_verified(memory, key, value, durability="durable", channel="dom_text",
