@@ -28,6 +28,32 @@ _AMOUNT = re.compile(
     r"^mức cọc(?: quy định)?\s*:?\s*(\d(?:[\d., \u00a0]*\d)?)",
     re.IGNORECASE | re.MULTILINE,
 )
+_RECEIVER_TOKEN = re.compile(r"\b((?!VI-|PH-|LC-)[A-Z]{2,}(?:-[A-Z0-9]+)+?)(?=Copy\b|\s|$)")
+
+
+class _BetweenMatch:
+    def __init__(self, value: str):
+        self._value = value
+
+    def __getitem__(self, idx: int) -> str:
+        return self._value
+
+
+class _ReceiverBetween:
+    """Mã tài khoản nằm giữa 2 mốc cố định của thẻ ví (nhãn ở giữa có thể bị đổi tên)."""
+
+    @staticmethod
+    def search(text: str):
+        low = text.lower()
+        a = low.find("số dư đầu phiên")
+        b = low.find("mức cọc quy định", a + 1) if a >= 0 else -1
+        if a < 0 or b < 0:
+            return None
+        tok = _RECEIVER_TOKEN.search(text[a:b])
+        return _BetweenMatch(tok[1]) if tok else None
+
+
+_RECEIVER_BETWEEN = _ReceiverBetween()
 _DRAWER_DIGIT = re.compile(r"^ngăn kệ số\s*:\s*([0-9])\b", re.IGNORECASE | re.MULTILINE)
 _FORM_ACTIONS = {"textbox": "fill_ref", "combobox": "select_ref", "checkbox": "check_ref"}
 
@@ -205,13 +231,17 @@ def update_memory(
     # (tài khoản nhận cọc `TK-...`, mức cọc quy định) & Ngăn thẻ đồng (chữ số ngăn kệ).
     # Lưu ý: nếu test khởi đầu từ giữa chừng có nạp sẵn `memory["selected_stamp"]`, hãy bảo toàn nó.
     wallet_text = norm_text(text)
-    if any(label in wallet_text for label in ("khay ví", "thẻ ví thành viên")):
+    if any(label in wallet_text for label in ("khay ví", "thẻ ví thành viên", "mức cọc quy định", "số dư đầu phiên")):
         has_receiver_copy = any(
             ref.get("role") == "button" and norm_text(ref.get("name")).startswith("copy tài khoản nhận cọc")
             for ref in refs
         )
         for key, pattern in ((RECEIVER_KEY, _RECEIVER), (AMOUNT_KEY, _AMOUNT)):
             match = pattern.search(text)
+            if not match and key == RECEIVER_KEY:
+                # Nhãn tài khoản nhận có thể bị đổi tên ở đề ẩn: lấy mã định danh nằm giữa
+                # 2 mốc cố định "Số dư đầu phiên" và "Mức cọc quy định" của thẻ ví.
+                match = _RECEIVER_BETWEEN.search(text)
             if match:
                 raw_value = match[1].strip()
                 if key == RECEIVER_KEY and has_receiver_copy:
@@ -235,7 +265,8 @@ def update_memory(
         book_text = []
         for index, line in enumerate(text_lines):
             label = norm_text(line)
-            if "gáy" in label and ("tem" in label or _STAMP.search(line)):
+            # Chú thích tem có thể bị đổi tên ở đề ẩn; hậu tố «· vị trí k» do sân khấu dựng là cố định.
+            if ("gáy" in label and ("tem" in label or _STAMP.search(line))) or re.search(r"·\s*vị trí\s*\d+\s*$", label):
                 book_text.append(line)
                 if index + 1 < len(text_lines) and _STAMP.fullmatch(text_lines[index + 1].strip()):
                     book_text.append(text_lines[index + 1].strip())

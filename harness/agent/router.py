@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import re
-import unicodedata
 
 from harness.runtime.models_catalog import cheapest_chat_model
 from harness.runtime.types import ModelRoute, Snapshot, StepContext
+
+from harness.agent.structure import fold, kind_from_signals, shelf_images  # helper dùng chung (không phải mô-đun lõi)
 
 # Bậc model leo thang (tên phải nằm trong harness/runtime/config/models_allowed.json).
 MID_MODEL = "gemini-3.5-flash-lite"
@@ -20,15 +21,10 @@ _ROOM_PATTERNS: tuple[tuple[str, str], ...] = (
 )
 
 
-def fold(text: str) -> str:
-    """Bỏ dấu tiếng Việt + chữ thường để so khớp bền với biến thể nhãn."""
-    s = unicodedata.normalize("NFD", str(text or ""))
-    s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
-    return s.replace("đ", "d").replace("Đ", "D").lower()
-
-
 def is_shelf(snapshot: Snapshot) -> bool:
     """Kệ ảnh: >= 4 ảnh role=img mà tên chỉ là vị trí (không mô tả bìa) → kênh chữ mù."""
+    if shelf_images(snapshot):
+        return True
     imgs = [r for r in (snapshot.get("refs") or []) if r.get("role") == "img"]
     if len(imgs) >= 4:
         return True
@@ -38,8 +34,9 @@ def is_shelf(snapshot: Snapshot) -> bool:
 def detect_context(snapshot: Snapshot) -> str | None:
     """Trả `context_id` khớp `## [CONTEXT: ...]` trong SKILL.md, hoặc None nếu chưa nhận ra phòng."""
     refs = snapshot.get("refs") or []
-    if any(r.get("autocomplete") == "one-time-code" for r in refs):
-        return "thu_ngan"
+    kind = kind_from_signals(snapshot)  # tín hiệu cấu trúc trước: bền với đề ẩn đổi tên đồ vật
+    if kind:
+        return kind
     if is_shelf(snapshot):
         return "muc_luc"
     props = " | ".join(
