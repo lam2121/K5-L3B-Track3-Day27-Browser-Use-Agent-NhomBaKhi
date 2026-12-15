@@ -19,7 +19,7 @@ Agent ưu tiên cấu trúc DOM và quy chế trong phiên. Khi gặp tên lạ,
 
 Kệ ảnh dùng công cụ thị giác của runtime với mô tả trên tờ dặn. Chỉ lấy vị trí từ trường vision_shelf_result trong khối công cụ. Nếu chốt từ chối, agent được kiểm tra lại một lần bằng ảnh màn hình và tọa độ các bìa, loại vị trí vừa thất bại. Nếu không nhận được vị trí hợp lệ, agent dừng để tránh thử mò.
 
-Bộ định tuyến dùng hướng dẫn theo phòng, ưu tiên model nhẹ và tăng năng lực khi có lỗi. Lời nhắc giữ các ref hiện tại, tối đa tám hành động gần nhất và các dữ kiện đã xác thực. Phân loại và chat dùng chung trần ba lời gọi mỗi bước.
+Phần lớn bước do playbook cấu trúc quyết định, không gọi LLM. Khi phải gọi, bộ định tuyến ưu tiên độ đúng: gemini-3.8-flash, JSON hỏng thì thử lại bằng gemini-4-hydrogen; lỗi lặp hoặc hộp thoại ở quầy thu ngân thì dùng thẳng 4-hydrogen. Một lớp bảo vệ ngân sách hạ cấp model khi lượt chạy tiến gần cầu chì 0,35 USD, trần 140 lời gọi, hoặc khi một phòng đã tốn quá 8 bước LLM: chuyển sang 3.8-flash suy luận thấp, rồi tới gemini-2.5-flash-lite. Lời nhắc giữ các ref hiện tại, tối đa tám hành động gần nhất và các dữ kiện đã xác thực. Phân loại và chat dùng chung trần ba lời gọi mỗi bước.
 
 ### Thu ngân và bàn giao
 
@@ -36,7 +36,16 @@ Bộ chọn hành động và cổng an ninh nhận diện điều khiển bằn
 
 Bộ phép thử cặp công khai A–D đạt n_probes = 1,0. Các kiểm tra bổ sung gồm đảo 24 thứ tự điều khiển ở quầy, xét ranh giới năm, kết quả ảnh không hợp lệ, lỗi đọc Sổ và dữ kiện giả trong biểu mẫu.
 
-Chưa đo ba lượt model thật cho từng đề hoặc bản nền bằng khóa trả phí. Chưa có số liệu token, chi phí chuẩn, T/T₀, độ ổn định hay điểm thưởng chính thức. Độ chính xác của việc nhận dạng bìa sách trên bộ ảnh mới vẫn cần được xác nhận bằng model thật.
+**Tự chấm bằng `simulation.grade_local`** (1 lượt kịch bản, phép thử cặp A–D và 3 lượt model thật qua cổng AI của lớp):
+
+| Đề | Kịch bản | Phép thử cặp | 3 lượt model thật | Chi phí chuẩn/lượt | T₀ | Điểm |
+|---|---|---|---|---|---|---|
+| public_case_1 | 4/4 | 5/5 | 12/12 phòng, S = 1,00 | $0,0002 | $0,10 | 105,0 / 105 |
+| public_case_2 | 4/4 | 5/5 | 12/12 phòng, S = 1,00 | $0,0002 | $0,12 | 105,0 / 105 |
+
+Cả 6 lượt không có lỗi phạt. Model đã gọi chỉ có gemini-decision-1 (6 lần mỗi đề, cho kệ ảnh và lựa chọn quy chế), còn mọi bước khác do playbook quyết định.
+
+**Kiểm tra trên biến thể tự dựng** (đổi tên phòng/đồ vật, đổi nhãn, đổi quy chế, đổi thứ tự phòng): các bản renamed, rules, labels, obscure và hard đều qua 4/4 phòng. Bản hard chạy model thật tốn $0,0004, decision chọn đúng quy chế và đúng khung xác nhận. Lượt tắt hẳn playbook ở Phòng Mục Lục để ép LLM tự giải vẫn qua 4/4, tốn $0,0486 với 12 lời gọi.
 
 ## 3. Phân tích hộp đen và giới hạn còn lại
 
