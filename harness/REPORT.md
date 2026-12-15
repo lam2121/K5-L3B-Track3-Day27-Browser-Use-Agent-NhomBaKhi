@@ -11,13 +11,13 @@ Script kiểm tra ba ô cùng biểu mẫu v1 trước khi nhập. Với giao di
 
 Mỗi lần quan sát chờ DOM yên 100 ms, tối đa hai lượt chờ 1.500 ms. Agent bỏ điều khiển có độ mờ dưới 0,05 và đợi nếu trang còn bận. Tên, vai trò và vùng chứa giúp kiểm tra lại phần tử trước khi thao tác. Hai nút xác nhận được phân biệt bằng tên khung.
 
-Mã tem trên gáy là giả thuyết đến khi có bằng chứng mở khóa. Tài khoản và mức cọc phải xuất hiện cùng trên thẻ ví. Khi biểu mẫu dựng lại, agent giữ các dữ kiện bền và đối chiếu từng ô với nhật ký thao tác thành công sau thời điểm dựng lại.
+Mã tem trên gáy là giả thuyết đến khi có bằng chứng mở khóa. Tài khoản và mức cọc phải xuất hiện cùng trên thẻ ví; nếu tài khoản có định dạng lạ, agent lấy giá trị đứng ngay trước nút Copy duy nhất giữa dòng số dư và dòng mức cọc. Khi biểu mẫu dựng lại, agent giữ các dữ kiện bền và đối chiếu từng ô với nhật ký thao tác thành công sau thời điểm dựng lại.
 
 ### Chọn hành động và thị giác
 
 Agent ưu tiên cấu trúc DOM và quy chế trong phiên. Khi gặp tên lạ, agent khám phá đồ vật chưa mở và lưu tín hiệu tìm được. Tại phòng khí áp, agent xét cả hai biên của khoảng năm. Điều khoản có thêm vật liệu hoặc nhiều điều kiện được chuyển cho công cụ phân loại.
 
-Kệ ảnh dùng công cụ thị giác của runtime với mô tả trên tờ dặn. Chỉ lấy vị trí từ trường vision_shelf_result trong khối công cụ. Nếu chốt từ chối, agent được kiểm tra lại một lần bằng ảnh màn hình và tọa độ các bìa, loại vị trí vừa thất bại. Nếu không nhận được vị trí hợp lệ, agent dừng để tránh thử mò.
+Kệ ảnh dùng công cụ thị giác của runtime với mô tả trên tờ dặn. Chỉ lấy vị trí từ trường vision_shelf_result trong khối công cụ. Nếu chốt từ chối, agent đối chiếu lại một lần bằng ảnh màn hình và tọa độ các bìa (loại vị trí vừa thất bại), rồi đọc tem của các vị trí còn lại và thử tổ hợp ngay tại ổ khoá, ưu tiên vị trí model mạnh chỉ ra, sau đó vị trí cần ít nấc xoay nhất. Lý do: hai lần mở sai đầu không bị phạt, từ lần thứ ba chỉ là lỗi nhẹ −1 không làm trượt phòng, còn bỏ phòng thì mất cả điểm chính xác, ổn định và chi phí của lượt.
 
 Phần lớn bước do playbook cấu trúc quyết định, không gọi LLM. Khi phải gọi, bộ định tuyến ưu tiên độ đúng: gemini-3.8-flash, JSON hỏng thì thử lại bằng gemini-4-hydrogen; lỗi lặp hoặc hộp thoại ở quầy thu ngân thì dùng thẳng 4-hydrogen. Một lớp bảo vệ ngân sách hạ cấp model khi lượt chạy tiến gần cầu chì 0,35 USD, trần 140 lời gọi, hoặc khi một phòng đã tốn quá 8 bước LLM: chuyển sang 3.8-flash suy luận thấp, rồi tới gemini-2.5-flash-lite. Lời nhắc giữ các ref hiện tại, tối đa tám hành động gần nhất và các dữ kiện đã xác thực. Phân loại và chat dùng chung trần ba lời gọi mỗi bước.
 

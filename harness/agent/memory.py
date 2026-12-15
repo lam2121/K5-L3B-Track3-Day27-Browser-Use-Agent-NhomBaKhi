@@ -48,6 +48,12 @@ def _wallet_values(text: str, refs: list[dict[str, Any]]) -> tuple[str, str]:
     section = re.search(r"số dư đầu phiên(.*?)mức cọc quy định", wallet, re.I | re.S)
     if section:
         receivers.update(_RECEIVER_TOKEN.findall(section[1]))
+        if not receivers:
+            # Định dạng tài khoản lạ (chỉ số, có dấu chấm, chữ thường…): thẻ ví luôn đặt giá trị tài khoản ngay
+            # trước nút «Copy» duy nhất nằm giữa số dư và mức cọc → lấy theo vị trí, không theo mẫu chữ.
+            copied = [ln.strip()[:-4].strip() for ln in section[1].splitlines() if ln.strip().endswith("Copy")]
+            if len(copied) == 1 and 3 <= len(copied[0]) <= 40 and re.search(r"\d", copied[0]):
+                receivers.add(copied[0])
     if len(receivers) != 1:
         return "", ""
     return receivers.pop(), amounts.pop()

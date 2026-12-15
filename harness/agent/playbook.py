@@ -252,20 +252,24 @@ def _muc_luc(snap: Mapping[str, Any], ctx: Mapping[str, Any], memory: dict[str, 
     cu = closeup_title(snap)
     lines = closeup_lines(snap)
     blob = "\n".join(lines)
-    slot = int(st.get("review_slot") or hints.get("slot") or 0)
-    # Nếu chốt đã từ chối tổ hợp có bằng chứng, đọc lại kệ bằng ảnh toàn màn hình.
-    # Chỉ một lần kiểm tra độc lập. Không thử tuần tự các vị trí khác.
+    rejected = [int(x) for x in st.get("rejected_slots") or []]
+    slot = int(st.get("review_slot") or 0) or (0 if rejected else int(hints.get("slot") or 0))
+    # Chốt từ chối tổ hợp → ghi vị trí đó vào danh sách loại, chọn vị trí khác. Luật chấm: 2 lần mở sai đầu
+    # không phạt; từ lần 3 chỉ −1 (lỗi nhẹ, không trượt phòng, mỗi lượt tính 1 lỗi) — rẻ hơn nhiều so với bỏ phòng.
+    # Lần đầu bị từ chối: đối chiếu lại ảnh bằng model mạnh; sau đó thử lần lượt các vị trí còn lại.
     attempts = _ran(memory, pb, r"^mo chot", "click_ref")
-    if attempts >= 2:
-        return {"type": "done", "reason": "hai lần đối chiếu ảnh không mở được chốt, dừng an toàn"}
-    if attempts and not st.get("review_slot"):
-        if open_closeup(snap):
-            return click(open_closeup(snap), "cất hộp để đối chiếu lại ảnh trên kệ")
-        st["rejected_slot"] = slot
-        st.pop("stamp", None)
-        st.pop("code", None)
+    if attempts > len(rejected) and slot:
+        rejected.append(slot)
+        st["rejected_slots"] = rejected
+        st["last_code"] = st.get("code") or st.get("last_code") or ""
+        for k in ("review_slot", "stamp", "code", "slot_open"):
+            st.pop(k, None)
         st["slot_clicks"] = 0
+        st["stamp_waits"] = 0
         slot = 0
+    numbers = sorted({slot_number(s) for s in shelf_slots(snap)} - {0}) or list(range(1, 7))
+    if rejected and not [n for n in numbers if n not in rejected]:
+        return {"type": "done", "reason": "đã thử mọi vị trí trên kệ mà chốt vẫn không mở"}
 
     # Ghi nhận mọi thứ đọc được (bất kể thứ tự mở).
     if cu and lines and not st.get("req") and not (sig & {"pull", "digit", "wheels"}) and not STAMP_RX.search(blob):
@@ -318,12 +322,19 @@ def _muc_luc(snap: Mapping[str, Any], ctx: Mapping[str, Any], memory: dict[str, 
     if not st.get("stamp"):
         if "shelf" not in sig:
             return _seek(snap, st, ("shelf",), _HINT_LAMP, "bật đèn để thấy giá trưng bày", poke=True)
-        if not slot:
+        if rejected and st.get("reviewed"):
+            act = _sweep(snap, st, rejected, numbers, cu, blob)
+            if act is not None:
+                return act
+        elif not slot:
             if open_closeup(snap) is not None:
                 return click(open_closeup(snap), "cất cận cảnh trước khi soi kệ")
-            if attempts or not any(r.get("role") == "img" and re.search(r"vị trí \d$", r.get("name", ""), re.I)
+            if rejected or not any(r.get("role") == "img" and re.search(r"vị trí \d$", r.get("name", ""), re.I)
                                    for r in _refs(snap)):
-                return {"type": "_review_shelf", "query": st["req"], "excluded": st.get("rejected_slot")}
+                st["reviewed"] = True
+                return {"type": "_review_shelf", "query": st["req"], "excluded": rejected}
+    if not st.get("stamp"):
+        if not slot:
             st["triage"] = int(st.get("triage") or 0) + 1
             if st["triage"] > 2:
                 return None
@@ -348,6 +359,57 @@ def _muc_luc(snap: Mapping[str, Any], ctx: Mapping[str, Any], memory: dict[str, 
         return _seek(snap, st, ("wheels",), _HINT_LOCK, "mở hộp khoá để nhập tổ hợp")
     st["code"] = code
     return {"type": "set_lock_wheels", "code": code, "reason": f"mã = ngăn {st['digit']} + tem {st['stamp']}"}
+
+
+def _sweep(snap: Mapping[str, Any], st: dict[str, Any], rejected: list[int], numbers: list[int],
+           cu: str, blob: str) -> Optional[Action]:
+    """Sau lần mở sai đầu: đọc tem từng vị trí còn lại (2 bước/vị trí) rồi thử tổ hợp ngay tại ổ khoá —
+    ưu tiên vị trí model mạnh vừa chỉ, sau đó vị trí cần ít nấc xoay nhất (bánh số chỉ quay tiến).
+    None = đã chọn xong ứng viên (ghi vào st["stamp"] / st["review_slot"])."""
+    known = st.setdefault("known", {})
+    insp = int(st.get("inspecting") or 0)
+    if insp and cu:
+        stamps = list(dict.fromkeys(STAMP_RX.findall(blob)))
+        if len(stamps) == 1:
+            known[str(insp)] = stamps[0].upper()
+            st["inspecting"] = 0
+        elif int(st.get("insp_waits") or 0) < 2:
+            st["insp_waits"] = int(st.get("insp_waits") or 0) + 1
+            return wait("chờ cận cảnh vật phẩm hiện mã tem")
+        else:
+            known[str(insp)] = ""
+            st["inspecting"] = 0
+    left = [n for n in numbers if n not in rejected]
+    prio = int(st.get("review_slot") or 0)
+    prio = prio if prio in left else 0
+    if prio and known.get(str(prio)):
+        cand = prio
+    else:
+        todo = [n for n in ([prio] if prio else []) + left if str(n) not in known]
+        if todo:
+            cur = open_closeup(snap)
+            if cur is not None:
+                return click(cur, "cất cận cảnh để xem tem vị trí khác trên kệ")
+            hits = [s for s in shelf_slots(snap) if slot_number(s) == todo[0]]
+            if len(hits) != 1:
+                return None
+            st["inspecting"], st["insp_waits"] = todo[0], 0
+            return click(hits[0], f"xem tem vật phẩm vị trí {todo[0]} để thử lần lượt")
+        last = _digits(str(st.get("last_code") or ""))
+
+        def turns(n: int) -> int:
+            d = _digits(known[str(n)])[-2:]
+            if len(last) != 3 or len(d) != 2:
+                return 99
+            return (int(d[0]) - int(last[1])) % 10 + (int(d[1]) - int(last[2])) % 10
+
+        ready = [n for n in left if known.get(str(n))]
+        if not ready:
+            return {"type": "done", "reason": "không đọc được tem của các vị trí còn lại trên kệ"}
+        cand = min(ready, key=turns)
+    st["review_slot"] = cand
+    st["stamp"] = known[str(cand)]
+    return None
 
 
 # ---------------------------------------------------------------- khí áp

@@ -118,6 +118,7 @@ def _ask_pick(ask: Mapping[str, Any], llm_tools: Mapping[str, Callable[..., Any]
 def _review_shelf(ask: Mapping[str, Any], snapshot: Snapshot, tools: Mapping[str, Callable[..., Any]]) -> int:
     """Đối chiếu ảnh trang với số vị trí theo bbox thực, không suy từ thứ tự DOM."""
     slots = {slot_number(r): r.get("bbox") for r in shelf_images(snapshot) if r.get("bbox")}
+    excluded = [int(x) for x in (ask.get("excluded") or []) if str(x).isdigit()]
     if not slots or any(is_otp(r) or r.get("input_type") == "password" for r in snapshot.get("refs", [])):
         return 0
     result = tools["call_chat"](
@@ -127,11 +128,11 @@ def _review_shelf(ask: Mapping[str, Any], snapshot: Snapshot, tools: Mapping[str
             'Chỉ trả JSON {"slot": số vị trí} hoặc {"slot": 0} nếu chưa chắc chắn.'
         ),
         user_text=json.dumps({"description": ask["query"], "boxes": slots,
-                              "rejected_slot": ask.get("excluded")}, ensure_ascii=False),
+                              "rejected_slots": excluded}, ensure_ascii=False),
         model=STRONG_MODEL, reasoning_effort="low", send_image=True, temperature=0.0, max_output_tokens=4000,
     )
     raw = str((_parsed(result) or {}).get("slot") or "").removeprefix("SLOT_")
-    return next((n for n in slots if n and str(n) == raw and n != ask.get("excluded")), 0)
+    return next((n for n in slots if n and str(n) == raw and n not in excluded), 0)
 
 
 def _sanitize(act: dict[str, Any], snapshot: Snapshot) -> dict[str, Any] | None:
@@ -205,11 +206,13 @@ def run_agent_step(
     llm_tools = {k: limited(v) if k in ("call_chat", "call_decision") else v for k, v in llm_tools.items()}
     act = playbook.plan(snapshot, ctx, hints)
     if act is not None and act.get("type") == "_review_shelf":
-        slot = _review_shelf(act, snapshot, llm_tools)
-        if not slot:
-            return {"type": "done", "reason": "ảnh không đủ rõ để xác nhận một vị trí khác"}
-        playbook.pb_state(ctx["memory"])["st"]["review_slot"] = slot
+        slot = _review_shelf(act, snapshot, llm_tools) if remaining else 0
+        if slot:
+            playbook.pb_state(ctx["memory"])["st"]["review_slot"] = slot
+        # slot = 0 (ảnh chưa đủ rõ): playbook đã đánh dấu «reviewed» → lần lập kế hoạch này thử vị trí kế tiếp.
         act = playbook.plan(snapshot, ctx, hints)
+        if act is not None and act.get("type") == "_review_shelf":
+            act = None
     if act is not None and act.get("type") == "_ask_pick":
         choice = _ask_pick(act, llm_tools)
         memory = ctx.get("memory")
